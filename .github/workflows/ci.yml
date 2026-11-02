@@ -50,6 +50,9 @@ jobs:
       - name: Check whitespace and production Compose
         run: |
           git show --format= --check HEAD
+          # Some Compose versions still require service env_file to exist during validation.
+          cp .env.example .env
+          trap 'rm -f .env' EXIT
           BOT_IMAGE=reels-bot:ci docker compose --project-directory . --env-file .env.example \
             -f deploy/compose.prod.yaml config --no-env-resolution --quiet
       - name: Run all offline tests, including real FFmpeg conversions
