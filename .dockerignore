@@ -15,3 +15,5 @@ backups
 tmp
 .github
 deploy
+tools
+dist

@@ -1,5 +1,15 @@
 # Результаты проверки
 
+## 3 ноября 2026: версионированные релизы и PR-only разработка
+
+- До первого merge релизной инфраструктуры все **183 теста** прошли в Docker с 1 CPU / 384 МиБ, без сети, с read-only rootfs, сброшенными capabilities и `no-new-privileges`. Локально шесть FFmpeg-тестов пропускаются без FFmpeg на хосте. Проверены OCI labels локально собранного образа и настоящий Docker rollout/rollback в одноразовом проекте.
+- Добавлены 20 тестов SemVer/changelog/заголовков PR, защиты истории, exact commit/tag identity, допуска только слитого PR, повторного выпуска без записей, продолжения частичной загрузки, SHA256, воспроизводимости архива, allowlist без секретов, image metadata, registry/API ошибок и статусов GitHub deployment.
+- Включена защита `main`: обязательные `PR policy` и `Tests (1 CPU, 384 MiB)`, strict up-to-date, обязательный PR, запрет force push/удаления, разрешение обсуждений и применение ограничений к администратору. Разрешён только squash merge; рабочие ветки удаляются после merge. Автоматический merge не включён.
+- Включены immutable GitHub releases и ruleset, запрещающий изменение/удаление `v*` tags. GHCR не предоставляет здесь блокировку ручного изменения image tag: pipeline отказывается его перезаписывать, а production использует неизменяемый digest.
+- `actionlint` v1.7.12 прошёл. CI и release workflow разделены; PR/рабочие ветки не имеют packages-write и SSH secrets. Релиз повторно тестирует точный публикуемый образ; deployment требует полного опубликованного immutable релиза и совпадения image digest.
+
+Здесь записана проверка **до первого merge**. Фактические результаты версионированного выпуска и deployment фиксируются в [Release and deploy](https://github.com/angrydish/reels-bot/actions/workflows/release.yml), а файлы, changelog и точный commit — в [GitHub Releases](https://github.com/angrydish/reels-bot/releases). Работающие сервисы на VPS во время подготовки не изменялись.
+
 ## 3 ноября 2026: первый production-деплой на VPS
 
 - Рабочие `.env`, `data/` и `secrets/` скопированы из `/root/reels-bot` в `/opt/reels-bot`. Исходные файлы сохранены. Бот остановлен только для согласованного копирования SQLite с WAL/SHM; контрольные суммы копии и первоначального снимка совпали с оригиналом, `PRAGMA quick_check` вернул `ok`.

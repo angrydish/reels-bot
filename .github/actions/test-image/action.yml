@@ -1,0 +1,32 @@
+name: Test production image
+description: Offline resource-limited tests and isolated Docker rollout/rollback
+inputs:
+  image:
+    description: Local image to test, without rebuilding it
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Check whitespace and production Compose
+      shell: bash
+      run: |
+        git show --format= --check HEAD
+        cp .env.example .env
+        trap 'rm -f .env' EXIT
+        BOT_IMAGE=reels-bot:ci docker compose --project-directory . --env-file .env.example \
+          -f deploy/compose.prod.yaml config --no-env-resolution --quiet
+    - name: Offline tests (1 CPU, 384 MiB, read-only)
+      shell: bash
+      env:
+        TEST_IMAGE: ${{ inputs.image }}
+      run: |
+        docker run --rm --network none --memory=384m --cpus=1 --pids-limit=64 \
+          --read-only --cap-drop ALL --security-opt no-new-privileges \
+          --mount type=volume,destination=/tmp \
+          -v "$PWD/tests:/app/tests:ro" -v "$PWD/deploy:/app/deploy:ro" -v "$PWD/tools:/app/tools:ro" \
+          "$TEST_IMAGE" python -m unittest discover -s tests -v
+    - name: Isolated real Docker rollout and rollback
+      shell: bash
+      env:
+        TEST_IMAGE: ${{ inputs.image }}
+      run: python3 tests/deploy_smoke.py "$TEST_IMAGE"

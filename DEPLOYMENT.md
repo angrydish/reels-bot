@@ -2,18 +2,19 @@
 
 ## Схема
 
-**GitHub → проверки → сборка → private GHCR → SSH → VPS → проверка запуска.**
+**Ветка → PR с CI → squash merge в main → версия / тег / GitHub Release / private GHCR → SSH → VPS → проверка запуска.**
 
-- CI работает на push в `main`, pull request и ручном запуске. На PR нет публикации и серверных secrets.
+- CI проверяет рабочие ветки и pull request. После merge в `main` отдельный `Release and deploy` проверяет происхождение commit из PR, версию/changelog, собирает и тестирует образ, публикует релиз и запускает deployment. На PR нет публикации и серверных secrets. Прямой push в `main` запрещён защитой ветки и дополнительно не принимается release workflow.
 - Сборка выполняется **на GitHub**, не на VPS. Тесты идут при 1 CPU / 384 МиБ, без сети, с read-only rootfs; есть настоящие FFmpeg-проверки и отдельный Docker smoke-тест деплоя/отката в одноразовом проекте.
 - Публикуется тот же образ, который проверен перед push. На VPS передаётся неизменяемый `ghcr.io/angrydish/reels-bot@sha256:…`, не `latest`. Приватность пакета проверяется до и после публикации.
+- Каждая версия имеет Git-тег `vX.Y.Z`, соответствующий GHCR tag и OCI labels с точным commit и URL GitHub Release. В релизе есть changelog, `release.json`, установочный комплект без секретов и SHA256-суммы. Повторный выпуск не перезаписывает существующий образ, тег или файлы. Порядок разработки и восстановления: [CONTRIBUTING.md](CONTRIBUTING.md).
 - Образ скачивается до остановки старого бота. После остановки копируется `data/` вместе с SQLite WAL/SHM, запускается новый контейнер.
 - Успех требует успешных Telegram `getUpdates`, живого обработчика, отсутствия рестартов и стабильного healthcheck в течение 20 секунд. Конкретный Instagram/YouTube-ролик эта проверка не проверяет.
 - Если запуск не удался, возвращается предыдущий **локальный image ID**, без сборки и скачивания. **База автоматически не откатывается**, чтобы не потерять новые данные; снимок остаётся для осознанного ручного восстановления.
 - GitHub concurrency и серверный `flock` исключают параллельные деплои. Устаревший commit не разворачивается поверх нового `main`.
 - BOT_TOKEN, cookies и база остаются на VPS. Сервер получает временный `GITHUB_TOKEN` только с `packages: read` через stdin. Временный Docker config удаляется после операции; постоянный PAT на сервере не нужен.
 
-**Автодеплой выключен до настройки сервера и secrets.** Без них работают CI и публикация образов. Не присылай приватный SSH-ключ, токен бота или cookies в чат.
+**Для нового сервера автодеплой выключен до настройки secrets и переменной `AUTO_DEPLOY`.** Без них работают CI и публикация релизов. На текущей VPS он уже подключён. Не присылай приватный SSH-ключ, токен бота или cookies в чат.
 
 ## Требования
 
@@ -146,14 +147,14 @@ gh variable set AUTO_DEPLOY --repo angrydish/reels-bot --body false
 
 BOT_TOKEN, cookies и `.env` в GitHub не нужны. GHCR использует автоматический `GITHUB_TOKEN`. Если пакет с этим именем уже существовал, он должен быть приватным и давать Actions-доступ этому репозиторию; при невозможности проверить приватность workflow остановится.
 
-GitHub Environment не обязателен: его доступность и required reviewers для приватных репозиториев зависят от тарифа. Если тариф позволяет, добавь `environment: production` в job `deploy` и перенеси серверные secrets туда. При нескольких авторах рекомендуется защита `main` с обязательным CI; автоматического merge нет.
+GitHub Environment с required reviewers не обязателен: его доступность для приватных репозиториев зависит от тарифа. Workflow регистрирует deployment `production` через API, не требует environment secrets и approval gate. При необходимости можно добавить `environment: production` в job `deploy` и перенести secrets туда. В текущем репозитории `main` защищена обязательными PR/CI, в том числе для администратора; автоматического merge нет. Опубликованные релизы immutable.
 
 ## 5. Первый ручной деплой, затем автоматический
 
-`Actions → CI and deploy → Run workflow`: ветка **main**, включить `deploy`. Или:
+`Actions → Release and deploy → Run workflow`: ветка **main**, включить `deploy`. Это повторный запуск выпуска текущего merge commit; версия уже должна находиться в `VERSION`, commit — происходить из PR. Или:
 
 ```bash
-gh workflow run ci.yml --repo angrydish/reels-bot --ref main -f deploy=true
+gh workflow run release.yml --repo angrydish/reels-bot --ref main -f deploy=true
 ```
 
 Дождись зелёного deploy, проверь `/status` и тестовую ссылку в Telegram. После этого:
@@ -162,7 +163,7 @@ gh workflow run ci.yml --repo angrydish/reels-bot --ref main -f deploy=true
 gh variable set AUTO_DEPLOY --repo angrydish/reels-bot --body true
 ```
 
-Теперь успешные push в `main` обновляют сервер. Вернуть `false` — отключить автодеплой, сохранив CI. Ручной запуск без `deploy=true` сервер не трогает.
+Теперь merge PR в `main` выпускает версию и обновляет сервер только после успешной публикации полного релиза. Вернуть `false` — отключить автодеплой, сохранив CI и релизы. Ручной запуск без `deploy=true` сервер не трогает.
 
 Есть короткая остановка единственного экземпляра, **zero-downtime не обещается**. Очередь в памяти при обновлении теряется; исходная ссылка остаётся, её нужно отправить снова.
 
