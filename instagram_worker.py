@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from core import normalize_url
+from download_limits import DownloadLimitExceeded, limit_worker_files, limited_ytdlp
 from downloader import (MAX_ALBUM_BYTES, MAX_ALBUM_ITEMS, MAX_AUDIO_BYTES, MAX_BYTES,
                         MAX_PHOTO_BYTES, failure_reason)
 
@@ -349,7 +350,6 @@ def fetch(ydl, url, directory, music_video=False):
 
 
 def main():
-    from yt_dlp import YoutubeDL
     from yt_dlp.networking.exceptions import HTTPError
     from yt_dlp.utils import DownloadError
 
@@ -375,9 +375,12 @@ def main():
     if args.cookies:
         options['cookiefile'] = args.cookies
     try:
-        with YoutubeDL(options, auto_init=False) as ydl:
+        with limited_ytdlp(options, auto_init=False) as ydl:
             ydl.add_info_extractor(instagram_extractor())
             fetch(ydl, args.url, directory, args.music_video)
+    except DownloadLimitExceeded as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     except PhotoError as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -394,4 +397,5 @@ def main():
 
 
 if __name__ == '__main__':
+    limit_worker_files()
     raise SystemExit(main())

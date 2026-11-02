@@ -227,9 +227,11 @@ class InstagramDownloaderTests(unittest.IsolatedAsyncioTestCase):
     async def test_failure_log_shows_reason_but_not_raw_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:
             async def create(*args, **kwargs):
-                kwargs['stderr'].write(b'ERROR: No video formats found! sessionid=secret-cookie https://private.invalid/token')
-                kwargs['stderr'].flush()
-                return SimpleNamespace(returncode=1, wait=AsyncMock(return_value=1))
+                import asyncio
+                stderr = asyncio.StreamReader()
+                stderr.feed_data(b'ERROR: No video formats found! sessionid=secret-cookie https://private.invalid/token')
+                stderr.feed_eof()
+                return SimpleNamespace(returncode=1, wait=AsyncMock(return_value=1), stderr=stderr)
             with patch('downloader.asyncio.create_subprocess_exec', create):
                 with self.assertLogs('reels_bot.download', level='WARNING') as logs:
                     with self.assertRaises(DownloadError):
