@@ -10,6 +10,7 @@ import requests
 from core import (TIKTOK_HOSTS, TIKTOK_SHORT_HOSTS, TIKTOK_SHARE_PATTERN,
                   TIKTOK_VIDEO_PATTERN, normalize_url)
 from downloader import MAX_BYTES, TIKTOK_FORMAT, failure_reason
+from download_limits import DownloadLimitExceeded, limit_worker_files, limited_ytdlp
 
 MAX_REDIRECTS = 5
 
@@ -95,7 +96,6 @@ def fetch(ydl, canonical):
 
 
 def main():
-    from yt_dlp import YoutubeDL
     from yt_dlp.extractor.tiktok import TikTokIE
     from yt_dlp.utils import DownloadError, ExtractorError
 
@@ -105,9 +105,12 @@ def main():
     args = parser.parse_args()
     try:
         canonical = resolve_url(args.url)
-        with YoutubeDL(options(args.directory), auto_init=False) as ydl:
+        with limited_ytdlp(options(args.directory), auto_init=False) as ydl:
             ydl.add_info_extractor(TikTokIE())  # No Generic, playlists, profiles or live streams.
             fetch(ydl, canonical)
+    except DownloadLimitExceeded as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     except TikTokError as exc:
         print(str(exc), file=sys.stderr)  # Only our fixed diagnostic strings, never response data.
         return 1
@@ -137,4 +140,5 @@ def main():
 
 
 if __name__ == '__main__':
+    limit_worker_files()
     raise SystemExit(main())

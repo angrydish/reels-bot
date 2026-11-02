@@ -7,12 +7,15 @@ import os
 import re
 import shutil
 import signal
+import stat
 import sys
 from pathlib import Path
 
 from core import normalize_url
+from download_limits import (MAX_LOG_BYTES, MAX_MEDIA_BYTES, MAX_WORKSPACE_BYTES,
+                             MAX_WORKSPACE_ENTRIES, MIN_FREE_BYTES, DownloadLimitExceeded)
 
-MAX_BYTES = 48_000_000
+MAX_BYTES = MAX_MEDIA_BYTES
 MAX_PHOTO_BYTES = 10_000_000
 MAX_AUDIO_BYTES = 8_000_000
 MAX_RENDER_BYTES = 16_000_000
@@ -34,6 +37,11 @@ class DownloadError(Exception):
 def failure_reason(detail):
     """Allowlisted diagnostic codes: never log arbitrary stderr or credentials."""
     text = detail.lower()
+    for code, reason in (('download_too_large', 'too_large'), ('file too large', 'too_large'),
+                         ('download_budget_exceeded', 'download_budget'),
+                         ('workspace_limit', 'workspace_limit'), ('low_disk_space', 'low_disk')):
+        if code in text:
+            return reason
     for reason in ('photo_conversion_failed', 'album_too_many', 'album_too_large', 'album_unavailable',
                    'music_unavailable', 'music_too_large', 'render_failed',
                    'short_link_unavailable', 'unsafe_redirect'):
@@ -96,6 +104,9 @@ def failure_message(source, detail):
         'album_unavailable': 'Не удалось получить все вложения альбома. Исходное сообщение остаётся.',
         'short_link_unavailable': 'Не удалось раскрыть короткую ссылку TikTok. Попробуй прямую ссылку на видео.',
         'unsafe_redirect': 'Короткая ссылка TikTok перенаправляет за пределы разрешённых адресов. Не буду её открывать.',
+        'download_budget': 'Загрузка остановлена: превышен безопасный объём данных или число запросов.',
+        'workspace_limit': 'Загрузка остановлена: временные файлы превысили безопасный лимит.',
+        'low_disk': 'Загрузка не продолжена: на сервере недостаточно свободного места.',
     }
     return messages.get(reason, f'Не удалось получить публикацию из {source}. Она может быть недоступна.') + ' Исходное сообщение не удалено.'
 
@@ -152,30 +163,125 @@ def read_album(path, *, allow_unconverted=False):
         raise DownloadError(failure_message('Instagram', 'ALBUM_UNAVAILABLE')) from None
 
 
+def check_workspace(directory):
+    if shutil.disk_usage(directory).free < MIN_FREE_BYTES:
+        raise DownloadLimitExceeded('LOW_DISK_SPACE')
+    root = Path(directory)
+    pending, size, entries = [root], 0, 0
+    while pending:
+        path = pending.pop()
+        try:
+            children = os.scandir(path)
+        except FileNotFoundError:
+            if path == root:
+                raise DownloadLimitExceeded('WORKSPACE_LIMIT') from None
+            continue
+        with children:
+            for child in children:
+                entries += 1
+                if entries > MAX_WORKSPACE_ENTRIES:
+                    raise DownloadLimitExceeded('WORKSPACE_LIMIT')
+                try:
+                    info = child.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue  # A downloader can rename/remove a partial fragment between scans.
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(Path(child.path))
+                elif stat.S_ISREG(info.st_mode):
+                    size += max(info.st_size, getattr(info, 'st_blocks', 0) * 512)
+                    if size > MAX_WORKSPACE_BYTES:
+                        raise DownloadLimitExceeded('WORKSPACE_LIMIT')
+                else:
+                    raise DownloadLimitExceeded('WORKSPACE_LIMIT')
+
+
 async def run_process(args, diagnostics, timeout, source, stdout=asyncio.subprocess.DEVNULL):
     env = os.environ.copy()
     env.setdefault('NODE_OPTIONS', '--max-old-space-size=128')
     env.setdefault('MALLOC_ARENA_MAX', '2')
     env.setdefault('OMP_NUM_THREADS', '1')
-    with Path(diagnostics).open('wb') as error_output:
-        process = await asyncio.create_subprocess_exec(
-            *args, stdout=stdout, stderr=error_output,
-            start_new_session=(os.name == 'posix'), env=env)
+    directory = Path(diagnostics).parent
+    env.update(TMPDIR=str(directory.resolve()), TMP=str(directory.resolve()), TEMP=str(directory.resolve()))
+    try:
+        check_workspace(directory)
+    except DownloadLimitExceeded as exc:
+        raise DownloadError(failure_message(source, str(exc))) from None
+    Path(diagnostics).write_bytes(b'')
+    process = await asyncio.create_subprocess_exec(
+        *args, stdout=stdout, stderr=asyncio.subprocess.PIPE,
+        start_new_session=(os.name == 'posix'), env=env)
+    tail = bytearray()
+    killed = False
+
+    def terminate_group():
+        nonlocal killed
+        if killed:
+            return
+        killed = True
         try:
-            await asyncio.wait_for(process.wait(), timeout)
-        except (TimeoutError, asyncio.CancelledError) as exc:
-            if process.returncode is None:
-                try:
-                    if os.name == 'posix':
-                        os.killpg(process.pid, signal.SIGKILL)
-                    else:
-                        process.kill()
-                except ProcessLookupError:
-                    pass
-            await process.wait()
-            if isinstance(exc, asyncio.CancelledError):
-                raise
-            raise DownloadError(f'{source} отвечает слишком долго. Попробуй позже. Исходное сообщение не удалено.') from None
+            if os.name == 'posix':
+                pid = getattr(process, 'pid', None)
+                if isinstance(pid, int) and pid > 1:
+                    os.killpg(pid, signal.SIGKILL)
+            elif process.returncode is None:
+                process.kill()
+        except ProcessLookupError:
+            pass
+
+    async def drain_diagnostics():
+        while chunk := await process.stderr.read(64 * 1024):
+            tail.extend(chunk)
+            if len(tail) > MAX_LOG_BYTES:
+                del tail[:-MAX_LOG_BYTES]
+
+    async def watch_workspace():
+        while True:
+            check_workspace(directory)
+            await asyncio.sleep(0.1)
+
+    reader = asyncio.create_task(drain_diagnostics()) if getattr(process, 'stderr', None) is not None else None
+
+    async def wait_and_drain():
+        await process.wait()
+        if reader:
+            await asyncio.shield(reader)
+
+    waiter = asyncio.create_task(wait_and_drain())
+    watcher = asyncio.create_task(watch_workspace())
+
+    async def supervise():
+        done, _ = await asyncio.wait((waiter, watcher), return_when=asyncio.FIRST_COMPLETED)
+        if watcher in done:
+            watcher.result()
+        await waiter
+        if watcher.done():
+            watcher.result()
+        check_workspace(directory)
+
+    try:
+        await asyncio.wait_for(supervise(), timeout)
+    except (TimeoutError, asyncio.CancelledError, DownloadLimitExceeded) as exc:
+        terminate_group()
+        await waiter
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        if isinstance(exc, DownloadLimitExceeded):
+            raise DownloadError(failure_message(source, str(exc))) from None
+        raise DownloadError(f'{source} отвечает слишком долго. Попробуй позже. Исходное сообщение не удалено.') from None
+    finally:
+        terminate_group()  # Reap leftover children even if the main worker has already exited.
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+        await asyncio.gather(waiter, return_exceptions=True)
+        if reader and not reader.done():
+            await asyncio.wait((reader,), timeout=1)
+            if not reader.done():
+                reader.cancel()
+        if reader:
+            await asyncio.gather(reader, return_exceptions=True)
+            Path(diagnostics).write_bytes(tail)
+    if process.returncode == -getattr(signal, 'SIGXFSZ', 9999):
+        raise DownloadError(failure_message(source, 'DOWNLOAD_TOO_LARGE'))
     return process.returncode
 
 
@@ -188,7 +294,11 @@ async def download(url, directory, cookies=None, timeout=150, *, music_video=Fal
     if not instagram and music_video:
         raise DownloadError(failure_message('Instagram', 'MUSIC_UNAVAILABLE'))
     source = 'YouTube' if youtube else 'Instagram' if instagram else 'TikTok'
-    args = [sys.executable, '-m', 'yt_dlp', '--ignore-config', '--no-cache-dir',
+    try:
+        check_workspace(directory)
+    except DownloadLimitExceeded as exc:
+        raise DownloadError(failure_message(source, str(exc))) from None
+    args = [sys.executable, str(Path(__file__).with_name('youtube_worker.py')), '--ignore-config', '--no-cache-dir',
              '--no-playlist', '--playlist-items', '1', '--no-progress', '--quiet',
              '--socket-timeout', '20', '--retries', '1', '--extractor-retries', '1',
              '--concurrent-fragments', '1', '--buffer-size', '64K', '--no-resize-buffer',
@@ -200,7 +310,8 @@ async def download(url, directory, cookies=None, timeout=150, *, music_video=Fal
         args += ['--compat-options', 'no-certifi']
     if youtube:
         args += ['--js-runtimes', 'node', '--merge-output-format', 'mp4',
-                 '--postprocessor-args', 'ffmpeg:-threads 1']
+                  '--postprocessor-args', 'ffmpeg:-threads 1',
+                  '--postprocessor-args', 'ffmpeg_i:-protocol_whitelist file,pipe -threads 1']
     elif instagram:
         # yt-dlp stays out of the long-lived Telegram process, including for photos.
         args = [sys.executable, str(Path(__file__).with_name('instagram_worker.py')),
@@ -211,7 +322,11 @@ async def download(url, directory, cookies=None, timeout=150, *, music_video=Fal
         args = [sys.executable, str(Path(__file__).with_name('tiktok_worker.py')), canonical, str(directory)]
     if cookies and instagram:
         cookie_copy = Path(directory) / 'cookies.txt'
-        shutil.copyfile(cookies, cookie_copy)
+        with Path(cookies).open('rb') as stream:
+            content = stream.read(1024 * 1024 + 1)
+        if len(content) > 1024 * 1024:
+            raise DownloadError(failure_message(source, 'does not look like a Netscape format cookies file'))
+        cookie_copy.write_bytes(content)
         cookie_copy.chmod(0o600)
         args += ['--cookies', str(cookie_copy)]
     if youtube:

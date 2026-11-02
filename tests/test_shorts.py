@@ -51,6 +51,7 @@ class ShortsDownloaderTests(unittest.IsolatedAsyncioTestCase):
                 result = await download(SHORT, tmp, cookies='/not/a/real/instagram-cookie-file')
             self.assertEqual(result, video)
             args = create.call_args.args
+            self.assertTrue(args[1].endswith('youtube_worker.py'))
             self.assertIn('--js-runtimes', args)
             self.assertIn('--merge-output-format', args)
             self.assertNotIn('--cookies', args)
