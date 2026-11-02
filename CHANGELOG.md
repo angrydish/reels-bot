@@ -3,6 +3,12 @@
 Все изменения релизов описываются здесь и проверяются в PR до слияния.
 Версии соответствуют [Semantic Versioning](https://semver.org/lang/ru/).
 
+## [1.0.1] - 2026-11-03
+
+### Исправлено
+- Временная авторизация GHCR отделена от конфигурации Buildx: удаление credentials больше не мешает post-action корректно удалить runner builder.
+- Первый полный выпуск `v1.0.0` проверен на настоящем GitHub и VPS: версия, changelog, package, immutable Release и production deployment связаны с одним commit.
+
 ## [1.0.0] - 2026-11-03
 
 ### ✨ Возможности бота
