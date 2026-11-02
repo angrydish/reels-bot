@@ -1,0 +1,27 @@
+services:
+  bot:
+    image: ${BOT_IMAGE:?Set an immutable image reference}
+    pull_policy: never
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ./data:/app/data
+      - ./secrets:/app/secrets:ro
+      # Disk, NOT tmpfs: downloads must not consume the VPS's scarce RAM.
+      - ./tmp:/tmp
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    init: true
+    mem_limit: 384m
+    mem_reservation: 128m
+    cpus: 1.0
+    pids_limit: 64
+    stop_grace_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"

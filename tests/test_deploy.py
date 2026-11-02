@@ -1,0 +1,222 @@
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from urllib.error import HTTPError
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from deploy.deploy import Deployer, DeploymentError, deployment_lock, read_payload
+from deploy.dispatch import configuration, dispatch
+from deploy.package_privacy import check_private
+
+IMAGE = 'ghcr.io/angrydish/reels-bot@sha256:' + 'a' * 64
+OLD = 'sha256:' + 'b' * 64
+TOKEN = 'temporary-registry-token'
+
+
+class FakeDocker:
+    def __init__(self, *, existing=True, healthy=True, previous_health=True, fail_pull=False, new_health=True):
+        self.exists = existing
+        self.image = OLD if existing else None
+        self.healthy = healthy
+        self.previous_health = previous_health
+        self.fail_pull = fail_pull
+        self.new_health = new_health
+        self.calls = []
+        self.restarts = '0'
+
+    def __call__(self, command, **kwargs):
+        args = command[1:]
+        self.calls.append((list(args), kwargs.get('input'), dict(kwargs['env'])))
+        output = ''
+        if args[0] == 'pull' and self.fail_pull:
+            raise subprocess.CalledProcessError(1, command, stderr=TOKEN)
+        if args[:2] == ['image', 'inspect']:
+            healthy = self.new_health if args[-1] == IMAGE else self.previous_health
+            output = json.dumps({'Test': ['CMD', 'python', 'healthcheck.py']} if healthy else None)
+        elif args[0] == 'inspect':
+            if args[2] == '{{.Image}}':
+                output = self.image
+            else:
+                health = ('healthy' if self.healthy else 'starting') if self.image == IMAGE else (
+                    'healthy' if self.previous_health else 'none')
+                output = f'running {health} {self.restarts if self.image == IMAGE else "0"}'
+        elif args[0] == 'compose' and '--file' in args:
+            operation = args[args.index('--file') + 2]
+            if operation == 'ps':
+                output = 'container-id' if self.exists else ''
+            elif operation == 'up':
+                self.exists, self.image = True, kwargs['env']['BOT_IMAGE']
+        return SimpleNamespace(stdout=output)
+
+
+class DeployTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / '.env').write_text('BOT_TOKEN=not-a-real-token\n')
+        (self.root / '.env').chmod(0o600)
+        (self.root / 'compose.prod.yaml').write_text('services: {}\n')
+        for name in ('data', 'secrets', 'tmp'):
+            (self.root / name).mkdir()
+        (self.root / 'data' / 'bot.sqlite3').write_bytes(b'database')
+        (self.root / 'data' / 'bot.sqlite3-wal').write_bytes(b'wal')
+        self.patch = patch('deploy.deploy.MIN_FREE_BYTES', 0)
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.logger = patch('deploy.deploy.log')
+        self.log = self.logger.start()
+        self.addCleanup(self.logger.stop)
+        self.now = 0
+
+    def deployer(self, runner):
+        def sleep(seconds):
+            self.now += seconds
+        return Deployer(self.root, run=runner, clock=lambda: self.now, sleep=sleep)
+
+    def test_payload_rejects_mutable_foreign_or_injected_images_without_echoing_token(self):
+        good = {'image': IMAGE, 'actor': 'angrydish', 'registry_token': TOKEN}
+        self.assertEqual(read_payload(io.BytesIO(json.dumps(good).encode())), (IMAGE, 'angrydish', TOKEN))
+        for image in ('ghcr.io/angrydish/reels-bot:latest', IMAGE + ';rm -rf /', 'evil.io/x@sha256:' + 'a' * 64):
+            with self.assertRaisesRegex(DeploymentError, '^Invalid deployment request$'):
+                read_payload(io.StringIO(json.dumps({**good, 'image': image})))
+        with self.assertRaises(DeploymentError):
+            read_payload(io.BytesIO(b'x' * 16385))
+
+    def test_image_is_pulled_before_stop_and_backup_includes_wal(self):
+        runner = FakeDocker()
+        deployer = self.deployer(runner)
+        deployer.deploy(IMAGE, 'angrydish', TOKEN)
+        commands = [call[0] for call in runner.calls]
+        pull = next(i for i, c in enumerate(commands) if c[0] == 'pull')
+        stop = next(i for i, c in enumerate(commands) if c[0] == 'compose' and 'stop' in c)
+        self.assertLess(pull, stop)
+        state = json.loads((self.root / '.deployment' / 'current.json').read_text())
+        self.assertEqual(state['image'], IMAGE)
+        self.assertEqual(state['previous_image'], OLD)
+        self.assertEqual((Path(state['backup']) / 'data' / 'bot.sqlite3-wal').read_bytes(), b'wal')
+        self.assertEqual((self.root / '.env').read_text(), 'BOT_TOKEN=not-a-real-token\n')
+        login = next(call for call in runner.calls if call[0][0] == 'login')
+        self.assertEqual(login[1], TOKEN + '\n')
+        self.assertNotIn(TOKEN, ' '.join(login[0]))
+        self.assertFalse(Path(login[2]['DOCKER_CONFIG']).exists())
+        self.assertNotIn(TOKEN, str(self.log.call_args_list))
+
+    def test_pull_failure_does_not_stop_existing_bot_and_cleans_credentials(self):
+        runner = FakeDocker(fail_pull=True)
+        deployer = self.deployer(runner)
+        with self.assertRaisesRegex(DeploymentError, 'pull'):
+            deployer.deploy(IMAGE, 'angrydish', TOKEN)
+        self.assertFalse(any('stop' in c[0] or 'up' in c[0] for c in runner.calls))
+        self.assertNotIn(TOKEN, str(self.log.call_args_list))
+        self.assertFalse(Path(runner.calls[1][2]['DOCKER_CONFIG']).exists())
+
+    def test_unhealthy_image_rolls_back_without_restoring_or_deleting_data(self):
+        runner = FakeDocker(healthy=False)
+        deployer = self.deployer(runner)
+        with self.assertRaisesRegex(DeploymentError, 'previous image restored'):
+            deployer.deploy(IMAGE, 'angrydish', TOKEN)
+        self.assertEqual(runner.image, OLD)
+        self.assertFalse((self.root / '.deployment' / 'current.json').exists())
+        self.assertEqual((self.root / 'data' / 'bot.sqlite3').read_bytes(), b'database')
+        self.assertFalse(any('prune' in c[0] or 'down' in c[0] for c in runner.calls))
+
+    def test_restart_loop_rolls_back(self):
+        runner = FakeDocker()
+        runner.restarts = '1'
+        with self.assertRaises(DeploymentError):
+            self.deployer(runner).deploy(IMAGE, 'angrydish', TOKEN)
+        self.assertEqual(runner.image, OLD)
+
+    def test_legacy_image_without_healthcheck_can_be_restored(self):
+        runner = FakeDocker(healthy=False, previous_health=False)
+        with self.assertRaises(DeploymentError):
+            self.deployer(runner).deploy(IMAGE, 'angrydish', TOKEN)
+        self.assertEqual(runner.image, OLD)
+
+    def test_first_failed_deployment_stops_failed_bot(self):
+        runner = FakeDocker(existing=False, healthy=False)
+        with self.assertRaises(DeploymentError):
+            self.deployer(runner).deploy(IMAGE, 'angrydish', TOKEN)
+        self.assertEqual(runner.calls[-1][0][-2:], ['stop', 'bot'])
+        self.assertTrue((self.root / 'data' / 'bot.sqlite3').exists())
+
+    def test_new_image_without_healthcheck_is_rejected_before_stop(self):
+        runner = FakeDocker(new_health=False)
+        with self.assertRaisesRegex(DeploymentError, 'without a healthcheck'):
+            self.deployer(runner).deploy(IMAGE, 'angrydish', TOKEN)
+        self.assertFalse(any('stop' in c[0] for c in runner.calls))
+
+    def test_insecure_env_or_symlink_is_rejected_before_docker(self):
+        for symlink in (False, True):
+            path = self.root / '.env'
+            path.unlink()
+            if symlink:
+                path.symlink_to(self.root / 'compose.prod.yaml')
+            else:
+                path.write_text('secret')
+                path.chmod(0o666)
+            runner = FakeDocker()
+            with self.assertRaises(DeploymentError):
+                self.deployer(runner).deploy(IMAGE, 'angrydish', TOKEN)
+            self.assertEqual(runner.calls, [])
+
+    def test_deployment_lock_rejects_parallel_run(self):
+        with deployment_lock(self.root):
+            with self.assertRaisesRegex(DeploymentError, 'already running'):
+                with deployment_lock(self.root):
+                    pass
+
+
+class DispatchTests(unittest.TestCase):
+    def environment(self):
+        return {'VPS_HOST': '192.0.2.10', 'VPS_USER': 'reels-deploy', 'VPS_PORT': '22',
+                'VPS_SSH_KEY': 'private-key-for-test', 'VPS_KNOWN_HOSTS': 'pinned-public-host-key',
+                'DEPLOY_IMAGE': IMAGE, 'REGISTRY_ACTOR': 'angrydish', 'REGISTRY_TOKEN': TOKEN}
+
+    def test_ssh_key_is_temporary_host_key_pinned_and_token_not_in_arguments(self):
+        seen = []
+        def run(command, **kwargs):
+            seen.append(command)
+            key = Path(command[command.index('-i') + 1])
+            self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+            self.assertIn('StrictHostKeyChecking=yes', command)
+            self.assertIn('BatchMode=yes', command)
+            self.assertNotIn(TOKEN, ' '.join(command))
+            self.assertEqual(json.loads(kwargs['input'])['registry_token'], TOKEN)
+            return SimpleNamespace(returncode=0)
+        self.assertEqual(dispatch(self.environment(), run=run), 0)
+        self.assertFalse(Path(seen[0][seen[0].index('-i') + 1]).exists())
+
+    def test_unconfigured_or_injected_settings_fail_before_ssh(self):
+        for key, value in (('VPS_HOST', '-oProxyCommand=bad'), ('VPS_USER', 'user;sh'),
+                           ('VPS_PORT', '0'), ('VPS_PORT', '22;sh'), ('VPS_SSH_KEY', ''),
+                           ('DEPLOY_IMAGE', 'ghcr.io/angrydish/reels-bot:latest')):
+            with self.assertRaises(ValueError):
+                configuration({**self.environment(), key: value})
+
+
+class PackagePrivacyTests(unittest.TestCase):
+    def test_only_private_package_is_accepted(self):
+        for visibility in ('public', 'internal', None):
+            with self.assertRaisesRegex(ValueError, 'must be private'):
+                check_private(TOKEN, open_url=lambda *a, **kw: io.BytesIO(json.dumps({'visibility': visibility}).encode()))
+        check_private(TOKEN, open_url=lambda *a, **kw: io.BytesIO(b'{"visibility":"private"}'))
+
+    def test_only_first_publication_can_accept_404(self):
+        def missing(*args, **kwargs):
+            raise HTTPError('unused', 404, 'missing', {}, None)
+        check_private(TOKEN, allow_missing=True, open_url=missing)
+        with self.assertRaises(ValueError):
+            check_private(TOKEN, open_url=missing)
+
+    def test_permission_error_is_not_treated_as_a_new_package(self):
+        def forbidden(*args, **kwargs):
+            raise HTTPError('unused', 403, TOKEN, {}, None)
+        with self.assertRaisesRegex(ValueError, '^Cannot verify package privacy: HTTP 403$'):
+            check_private(TOKEN, allow_missing=True, open_url=forbidden)

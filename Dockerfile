@@ -5,6 +5,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certi
 WORKDIR /app
 COPY requirements.lock.txt .
 RUN pip install --no-cache-dir -r requirements.lock.txt
-COPY bot.py core.py downloader.py instagram_worker.py ./
+COPY bot.py core.py downloader.py instagram_worker.py healthcheck.py ./
 ENV PYTHONUNBUFFERED=1 MALLOC_ARENA_MAX=2 OMP_NUM_THREADS=1 NODE_OPTIONS=--max-old-space-size=128
+LABEL org.opencontainers.image.source="https://github.com/angrydish/reels-bot"
+HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=3 CMD ["python", "healthcheck.py"]
 CMD ["python", "bot.py"]

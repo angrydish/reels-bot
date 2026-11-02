@@ -14,9 +14,11 @@ from telegram import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, In
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (AIORateLimiter, Application, CallbackQueryHandler,
                           CommandHandler, MessageHandler, filters)
+from telegram.request import HTTPXRequest
 
 from core import REACTIONS, Store, extract_urls, only_links
 from downloader import MAX_ALBUM_ITEMS, DownloadError, download, photo_has_music, read_album, render_music
+from healthcheck import HealthMarker
 
 LOG = logging.getLogger('reels_bot')
 HELP = ('Кидай ссылку на Instagram, kkinstagram.com или YouTube Shorts - пришлю видео сюда.\n'
@@ -30,6 +32,29 @@ HELP = ('Кидай ссылку на Instagram, kkinstagram.com или YouTube 
         'Удаление настраивают только администраторы группы. '
         'Для чтения ссылок отключи Privacy Mode в BotFather и заново добавь бота '
         'или назначь его администратором.')
+
+
+class PollingRequest(HTTPXRequest):
+    def __init__(self, service, **kwargs):
+        super().__init__(**kwargs)
+        self.service = service
+
+    async def do_request(self, *args, **kwargs):
+        try:
+            response = await super().do_request(*args, **kwargs)
+        except Exception:
+            self.service.poll_failed()
+            raise
+        try:
+            payload = json.loads(response[1]) if response[0] == 200 else {}
+            successful = payload.get('ok') is True and isinstance(payload.get('result'), list)
+        except (ValueError, TypeError, AttributeError):
+            successful = False
+        if successful:
+            self.service.poll_succeeded()
+        else:
+            self.service.poll_failed()
+        return response
 
 
 def keyboard(counts=None, music=False):
@@ -84,15 +109,33 @@ class MusicJob:
 
 
 class ReelsBot:
-    def __init__(self, store, allowed_chats=(), cookies=None):
+    def __init__(self, store, allowed_chats=(), cookies=None, health=None):
         self.store = store
         self.allowed_chats = set(allowed_chats)
         self.cookies = cookies
+        self.health = health
         self.queue = asyncio.Queue(maxsize=5)
         self.pending = set()
         self.active = set()
         self.workers = []
         self.reaction_lock = asyncio.Lock()
+
+    def poll_succeeded(self):
+        if self.health:
+            try:
+                if self.workers and all(not worker.done() for worker in self.workers):
+                    self.health.mark()
+                else:
+                    self.health.clear()
+            except OSError:
+                LOG.warning('Could not update health marker')
+
+    def poll_failed(self):
+        if self.health:
+            try:
+                self.health.clear()
+            except OSError:
+                LOG.warning('Could not clear health marker')
 
     def allowed(self, update):
         chat = update.effective_chat
@@ -449,6 +492,7 @@ class ReelsBot:
             LOG.warning('Instagram cookies enabled without ALLOWED_CHAT_IDS; restrict access to trusted chats')
 
     async def stop(self, app):
+        self.poll_failed()
         for worker in self.workers:
             worker.cancel()
         await asyncio.gather(*self.workers, return_exceptions=True)
@@ -460,6 +504,8 @@ async def on_error(update, context):
 
 
 def main():
+    health = HealthMarker()
+    health.clear()  # A restart must not inherit the previous process's ready marker.
     load_dotenv()
     token = os.getenv('BOT_TOKEN', '').strip()
     if not token or token == 'PUT_TOKEN_HERE':
@@ -471,11 +517,13 @@ def main():
         allowed = [int(value.strip()) for value in os.getenv('ALLOWED_CHAT_IDS', '').split(',') if value.strip()]
     except ValueError:
         raise SystemExit('ALLOWED_CHAT_IDS должен содержать номера чатов через запятую.') from None
-    service = ReelsBot(Store(os.getenv('DATABASE_PATH', 'data/bot.sqlite3')), allowed, cookies)
+    service = ReelsBot(Store(os.getenv('DATABASE_PATH', 'data/bot.sqlite3')), allowed, cookies, health)
+    polling = PollingRequest(service, connection_pool_size=1, connect_timeout=30, read_timeout=30,
+                             pool_timeout=30)
     app = (Application.builder().token(token).concurrent_updates(2).connection_pool_size(4)
            .pool_timeout(30)
            .connect_timeout(30).read_timeout(30)
-           .get_updates_connect_timeout(30).get_updates_read_timeout(30)
+           .get_updates_request(polling)
            .rate_limiter(AIORateLimiter(max_retries=2)).media_write_timeout(90)
            .post_init(service.initialize).post_stop(service.stop).build())
     app.add_handler(CommandHandler(['start', 'help'], service.start))

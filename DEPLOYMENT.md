@@ -1,0 +1,205 @@
+# CI и деплой на VPS с 512 МБ RAM
+
+## Схема
+
+**GitHub → проверки → сборка → private GHCR → SSH → VPS → проверка запуска.**
+
+- CI работает на push в `main`, pull request и ручном запуске. На PR нет публикации и серверных secrets.
+- Сборка выполняется **на GitHub**, не на VPS. Тесты идут при 1 CPU / 384 МиБ, без сети, с read-only rootfs; есть настоящие FFmpeg-проверки и отдельный Docker smoke-тест деплоя/отката в одноразовом проекте.
+- Публикуется тот же образ, который проверен перед push. На VPS передаётся неизменяемый `ghcr.io/angrydish/reels-bot@sha256:…`, не `latest`. Приватность пакета проверяется до и после публикации.
+- Образ скачивается до остановки старого бота. После остановки копируется `data/` вместе с SQLite WAL/SHM, запускается новый контейнер.
+- Успех требует успешных Telegram `getUpdates`, живого обработчика, отсутствия рестартов и стабильного healthcheck в течение 20 секунд. Конкретный Instagram/YouTube-ролик эта проверка не проверяет.
+- Если запуск не удался, возвращается предыдущий **локальный image ID**, без сборки и скачивания. **База автоматически не откатывается**, чтобы не потерять новые данные; снимок остаётся для осознанного ручного восстановления.
+- GitHub concurrency и серверный `flock` исключают параллельные деплои. Устаревший commit не разворачивается поверх нового `main`.
+- BOT_TOKEN, cookies и база остаются на VPS. Сервер получает временный `GITHUB_TOKEN` только с `packages: read` через stdin. Временный Docker config удаляется после операции; постоянный PAT на сервере не нужен.
+
+**Автодеплой выключен до настройки сервера и secrets.** Без них работают CI и публикация образов. Не присылай приватный SSH-ключ, токен бота или cookies в чат.
+
+## Требования
+
+- Linux **x86_64 / amd64** (`uname -m`). Для ARM сначала нужно изменить и проверить сборку: текущий workflow собирает amd64.
+- Docker Engine, Docker Compose V2 (рекомендуется 2.20+), Python 3.10+, sudo, OpenSSH.
+- Минимум **2 ГиБ свободного диска перед обновлением**, место для двух образов и резервных копий. Образ с FFmpeg/Node.js занимает заметное место на диске, но все библиотеки постоянно в RAM не загружаются.
+- Исходящий HTTPS к GHCR/GitHub и сервисам бота; входящий доступ GitHub-hosted runner к SSH-порту. Домен, HTTP-порт и webhook не нужны.
+- Не устанавливай self-hosted Actions runner на эту VPS. Swap может помочь Docker при распаковке, но скрипт настройки ОС/firewall/swap не меняет.
+
+## 1. Подготовить сервер один раз
+
+На VPS из прежнего каталога проекта:
+
+```bash
+cd ~/reels-bot
+git pull --ff-only
+docker compose stop bot
+```
+
+Останови также экземпляры через другой Compose-проект/systemd, если они есть. Два бота на одном токене запускать нельзя. Старые `.env`, `data/`, `secrets/` не удалять.
+
+Команды ниже — для **первого переноса**, не для перезаписи уже работающего `/opt/reels-bot`:
+
+```bash
+sudo install -d -m 700 /opt/reels-bot
+sudo install -d -m 700 /opt/reels-bot/data /opt/reels-bot/secrets /opt/reels-bot/tmp
+sudo install -m 600 .env /opt/reels-bot/.env
+sudo cp -a data/. /opt/reels-bot/data/
+# Если cookies есть:
+sudo cp -a secrets/. /opt/reels-bot/secrets/
+sudo chown -R root:root /opt/reels-bot
+sudo install -m 644 deploy/compose.prod.yaml /opt/reels-bot/compose.prod.yaml
+sudo install -m 755 deploy/deploy.py /usr/local/sbin/reels-bot-deploy
+```
+
+Если `data/` или `secrets/` ещё нет, соответствующий `cp` пропусти. Старый каталог оставь резервной копией. Если настройка не закончена, старого бота можно запустить прежней командой, не запуская новый одновременно.
+
+Проверь локально на сервере, не публикуя `.env`:
+
+- `DATABASE_PATH=data/bot.sqlite3` либо путь внутри `/app/data/`.
+- Cookies: `INSTAGRAM_COOKIES_FILE=/app/secrets/instagram.txt`, файл в `/opt/reels-bot/secrets/instagram.txt`.
+- `ALLOWED_CHAT_IDS` ограничивает доступ твоими чатами.
+
+Production rootfs read-only, capabilities сброшены, `no-new-privileges` включён. `data/` и дисковая `tmp/` доступны для записи, cookies — только для чтения. Для `/tmp` **не используется tmpfs**: ролики не занимают RAM как файловое хранилище.
+
+## 2. Ограниченный SSH-ключ для CI
+
+На своём компьютере в локальном клоне:
+
+```bash
+mkdir -p secrets
+ssh-keygen -t ed25519 -N '' -f secrets/vps_deploy -C reels-bot-github-actions
+```
+
+`secrets/` исключён из Git и Docker. Не используй для CI свой личный root-ключ.
+
+На VPS:
+
+```bash
+sudo useradd --create-home --shell /bin/sh reels-deploy
+sudo install -d -o reels-deploy -g reels-deploy -m 700 /home/reels-deploy/.ssh
+sudo visudo -f /etc/sudoers.d/reels-bot-deploy
+```
+
+В sudoers добавь:
+
+```sudoers
+reels-deploy ALL=(root) NOPASSWD: /usr/local/sbin/reels-bot-deploy
+```
+
+```bash
+sudo chmod 440 /etc/sudoers.d/reels-bot-deploy
+sudo visudo -cf /etc/sudoers.d/reels-bot-deploy
+sudoedit /home/reels-deploy/.ssh/authorized_keys
+```
+
+В `authorized_keys` одна строка: вместо `AAAA…` публичный ключ из `secrets/vps_deploy.pub`:
+
+```text
+restrict,command="sudo -n /usr/local/sbin/reels-bot-deploy" ssh-ed25519 AAAA… reels-bot-github-actions
+```
+
+```bash
+sudo chown reels-deploy:reels-deploy /home/reels-deploy/.ssh/authorized_keys
+sudo chmod 600 /home/reels-deploy/.ssh/authorized_keys
+```
+
+**Не добавляй пользователя в группу `docker`**: это практически root. Ключ не получает обычный shell, SFTP, forwarding или agent. Entry point принимает только ограниченный JSON с digest образа этого проекта и временной авторизацией GHCR; удалённые пути/команды не исполняются. Скрипт и Compose на сервере root-owned и обновляются администратором отдельно.
+
+## 3. Проверить SSH host key
+
+Через доверенную консоль провайдера или проверенный SSH-сеанс:
+
+```bash
+sudo ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+Локально, подставив реальный адрес и порт:
+
+```bash
+ssh-keyscan -p 22 -t ed25519 VPS_ADDRESS > secrets/vps_known_hosts
+ssh-keygen -lf secrets/vps_known_hosts
+```
+
+**Сравни SHA256 fingerprint с сервером по доверенному каналу.** Сам по себе `ssh-keyscan` сервер не удостоверяет. Только после совпадения сохраняй файл в GitHub. В workflow нет слепого сканирования и `StrictHostKeyChecking=no`/`accept-new`.
+
+## 4. Настроить GitHub secrets и variables
+
+`angrydish/reels-bot → Settings → Secrets and variables → Actions`, repository secrets:
+
+| Secret | Значение |
+| --- | --- |
+| `VPS_HOST` | IP/DNS без `ssh://`, пользователя и порта |
+| `VPS_USER` | `reels-deploy` |
+| `VPS_SSH_KEY` | Полное содержимое приватного `secrets/vps_deploy` |
+| `VPS_KNOWN_HOSTS` | Содержимое проверенного `secrets/vps_known_hosts` |
+
+Variables: `VPS_PORT=22` (или свой порт), `AUTO_DEPLOY=false` либо пока отсутствует.
+
+Локально через GitHub CLI:
+
+```bash
+gh secret set VPS_HOST --repo angrydish/reels-bot
+gh secret set VPS_USER --repo angrydish/reels-bot --body reels-deploy
+gh secret set VPS_SSH_KEY --repo angrydish/reels-bot < secrets/vps_deploy
+gh secret set VPS_KNOWN_HOSTS --repo angrydish/reels-bot < secrets/vps_known_hosts
+gh variable set VPS_PORT --repo angrydish/reels-bot --body 22
+gh variable set AUTO_DEPLOY --repo angrydish/reels-bot --body false
+```
+
+BOT_TOKEN, cookies и `.env` в GitHub не нужны. GHCR использует автоматический `GITHUB_TOKEN`. Если пакет с этим именем уже существовал, он должен быть приватным и давать Actions-доступ этому репозиторию; при невозможности проверить приватность workflow остановится.
+
+GitHub Environment не обязателен: его доступность и required reviewers для приватных репозиториев зависят от тарифа. Если тариф позволяет, добавь `environment: production` в job `deploy` и перенеси серверные secrets туда. При нескольких авторах рекомендуется защита `main` с обязательным CI; автоматического merge нет.
+
+## 5. Первый ручной деплой, затем автоматический
+
+`Actions → CI and deploy → Run workflow`: ветка **main**, включить `deploy`. Или:
+
+```bash
+gh workflow run ci.yml --repo angrydish/reels-bot --ref main -f deploy=true
+```
+
+Дождись зелёного deploy, проверь `/status` и тестовую ссылку в Telegram. После этого:
+
+```bash
+gh variable set AUTO_DEPLOY --repo angrydish/reels-bot --body true
+```
+
+Теперь успешные push в `main` обновляют сервер. Вернуть `false` — отключить автодеплой, сохранив CI. Ручной запуск без `deploy=true` сервер не трогает.
+
+Есть короткая остановка единственного экземпляра, **zero-downtime не обещается**. Очередь в памяти при обновлении теряется; исходная ссылка остаётся, её нужно отправить снова.
+
+## Состояние и обслуживание
+
+На VPS от администратора:
+
+```bash
+sudo cat /opt/reels-bot/.deployment/current.json
+docker ps --filter label=com.docker.compose.project=reels-bot
+docker stats --no-stream
+```
+
+В состоянии — digest релиза, предыдущий image ID и путь снимка, без токенов. Не публикуй полный `docker inspect`: `.Config.Env` содержит секреты.
+
+Для production Compose нужен образ, а старый `compose.yaml` со сборкой больше не используется:
+
+```bash
+IMAGE=$(sudo python3 -c 'import json; print(json.load(open("/opt/reels-bot/.deployment/current.json"))["image"])')
+sudo env BOT_IMAGE="$IMAGE" docker compose --project-directory /opt/reels-bot \
+  --project-name reels-bot -f /opt/reels-bot/compose.prod.yaml logs --tail=100 bot
+```
+
+Ручной откат: сначала выключить `AUTO_DEPLOY`, убедиться, что прежний образ существует, затем:
+
+```bash
+PREVIOUS=$(sudo python3 -c 'import json; print(json.load(open("/opt/reels-bot/.deployment/current.json"))["previous_image"] or "")')
+test -n "$PREVIOUS" && sudo env BOT_IMAGE="$PREVIOUS" docker compose --project-directory /opt/reels-bot \
+  --project-name reels-bot -f /opt/reels-bot/compose.prod.yaml up -d --no-build --pull never --force-recreate bot
+```
+
+**Откат образа не является откатом SQLite.** Несовместимая будущая миграция потребует отдельного восстановления снимка с сохранением нынешней базы. Неверный `.env` или общую недоступность Telegram откат тоже не исправит.
+
+Образы и снимки автоматически не удаляются. Глобальные `docker system/image prune` и удаление volumes не запускаются. Контролируй диск, удаляй только явно выбранные старые релизы, сохраняя текущий и предыдущий. При нехватке места скрипт не начинает обновление.
+
+Docker **не перезапускает контейнер только из-за `unhealthy`**. При деплое это вызывает откат; в обычной работе — диагностический статус. `restart: unless-stopped` поднимает завершившийся процесс, но не лечит сетевые ограничения Instagram.
+
+## Что осталось подключить
+
+Нужны адрес VPS, SSH-порт, подтверждение `uname -m`, установка entrypoint/ключа и заполнение secrets. Эти данные пока не предоставлены. Неизвестные серверы, root-доступ, SSH и firewall автоматически не меняются.

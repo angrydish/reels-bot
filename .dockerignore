@@ -1,4 +1,6 @@
 .env
+.env.*
+!.env.example
 .venv
 .git
 __pycache__
@@ -7,3 +9,9 @@ tests
 data
 secrets
 cookies*.txt
+backups
+.deployment
+.deploy.lock
+tmp
+.github
+deploy

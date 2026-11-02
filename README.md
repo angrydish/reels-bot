@@ -5,6 +5,12 @@
 Если Instagram не вернул видеопоток, бот пробует отправить фотографию без музыки. Если в данных публикации найдена аудиодорожка, под фото появляется кнопка «🎵 Сделать видео». Настроен для личного использования на VPS с одним ядром и 512 МБ RAM.
 Карусели отправляются целиком альбомами: фотографии и видео по порядку, доступная музыка — отдельным аудиосообщением.
 
+## CI и автоматический деплой
+
+GitHub Actions проверяет изменения, собирает и публикует приватный Docker-образ. VPS получает готовый образ по digest — сборки на сервере с 512 МБ RAM нет. Деплой проверяет настоящий Telegram polling, копирует `data/` и возвращает предыдущий образ при неудачном запуске.
+
+**Автодеплой выключен до настройки сервера и secrets.** Подготовка VPS, SSH host key, первый ручной запуск, включение автодеплоя и ограничения отката: **[DEPLOYMENT.md](DEPLOYMENT.md)**.
+
 ## Быстрый запуск через Docker
 
 1. Открой [@BotFather](https://t.me/BotFather), отправь `/newbot`, выбери имя и получи токен.
@@ -229,7 +235,7 @@ python3 -m venv .venv
 ```bash
 docker build -t reels-bot:low-memory .
 docker run --rm --network none --memory=384m --cpus=1 --pids-limit=64 \
-  -v "$PWD/tests:/app/tests:ro" reels-bot:low-memory \
+  -v "$PWD/tests:/app/tests:ro" -v "$PWD/deploy:/app/deploy:ro" reels-bot:low-memory \
   python -m unittest discover -s tests -v
 ```
 
