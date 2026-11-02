@@ -1,0 +1,235 @@
+"""Загрузка в отдельном процессе с тайм-аутом и ограничением размера."""
+import asyncio
+import json
+import logging
+import math
+import os
+import shutil
+import signal
+import sys
+from pathlib import Path
+
+from core import normalize_url
+
+MAX_BYTES = 48_000_000
+MAX_PHOTO_BYTES = 10_000_000
+MAX_AUDIO_BYTES = 8_000_000
+MAX_RENDER_BYTES = 16_000_000
+# Prefer a ready-made MP4; if necessary, merge streams without re-encoding.
+YOUTUBE_FORMAT = ('best[ext=mp4][vcodec^=avc1][height<=1280][width<=1280][filesize<=?48000000]/'
+                  'bestvideo[ext=mp4][vcodec^=avc1][height<=1280][width<=1280][filesize<=?40000000]+'
+                  'bestaudio[ext=m4a][filesize<=?8000000]')
+LOG = logging.getLogger('reels_bot.download')
+
+
+class DownloadError(Exception):
+    pass
+
+
+def failure_reason(detail):
+    """Allowlisted diagnostic codes: never log arbitrary stderr or credentials."""
+    text = detail.lower()
+    for reason in ('music_unavailable', 'music_too_large', 'render_failed'):
+        if reason in text:
+            return reason
+    if 'photo_too_large' in text:
+        return 'photo_too_large'
+    if 'photo_unavailable' in text:
+        return 'photo_unavailable'
+    if 'cookies are no longer valid' in text or 'does not look like a netscape' in text:
+        return 'invalid_cookies'
+    if 'timed out' in text or 'timeout' in text:
+        return 'timeout'
+    if 'certificate verify failed' in text:
+        return 'certificate'
+    if 'http error 429' in text or 'too many requests' in text or 'rate-limit' in text:
+        return 'rate_limit'
+    if "isn't available to everyone" in text or 'certain audiences' in text or 'age-restricted' in text:
+        return 'restricted'
+    if any(s in text for s in ('sign in', 'login required', 'log in', 'confirm you’re not a bot', "confirm you're not a bot")):
+        return 'login'
+    if 'http error 403' in text:
+        return 'forbidden'
+    if 'http error 404' in text:
+        return 'not_found'
+    if any(s in text for s in ('larger than', 'max-filesize', 'maximum filesize')):
+        return 'too_large'
+    if any(s in text for s in ('no video formats', 'there is no video in this post')):
+        return 'no_video_formats'
+    if 'requested format is not available' in text:
+        return 'format'
+    if 'out of memory' in text or 'memoryerror' in text or 'heap limit' in text:
+        return 'memory'
+    return 'unknown'
+
+
+def failure_message(source, detail):
+    reason = failure_reason(detail)
+    messages = {
+        'timeout': f'{source} не ответил вовремя. Попробуй позже.',
+        'certificate': f'Не удалось проверить сертификат соединения с {source}.',
+        'restricted': f'{source} ограничивает просмотр этого ролика. Без подходящей авторизации он недоступен.',
+        'login': f'{source} требует вход или проверку пользователя.',
+        'invalid_cookies': 'Instagram отклонил cookies или их формат. Обнови файл сессии.',
+        'rate_limit': f'{source} ограничил частоту запросов (429/rate limit). Попробуй позже.',
+        'forbidden': f'{source} запретил доступ (403). Возможны ограничения сервера или сессии.',
+        'not_found': f'{source} не нашёл публикацию (404).',
+        'too_large': 'Ролик больше допустимого размера.',
+        'photo_too_large': 'Фотография больше 10 МБ; отправить её без обработки нельзя.',
+        'photo_unavailable': 'Видеопотока нет, а доступную фотографию получить не удалось. Возможно, это фото с музыкой.',
+        'no_video_formats': f'{source} не вернул видеопоток (No video formats found). Возможно, это фото с музыкой; это не обязательно ошибка cookies.',
+        'format': f'{source} не предоставил подходящее видео MP4.',
+        'memory': 'Загрузчику не хватило памяти. Попробуй другой ролик.',
+        'music_unavailable': 'Instagram не отдал доступную музыку этой фотографии. Фото остаётся в чате.',
+        'music_too_large': 'Аудиодорожка больше 8 МБ. Фото остаётся в чате.',
+        'render_failed': 'Не удалось собрать видео в заданных пределах. Фото остаётся в чате.',
+    }
+    return messages.get(reason, f'Не удалось скачать видео из {source}. Оно может быть недоступно.') + ' Ссылка сохранена.'
+
+
+def read_tail(path, limit=16000):
+    with path.open('rb') as stream:
+        stream.seek(0, os.SEEK_END)
+        stream.seek(max(0, stream.tell() - limit))
+        return stream.read(limit).decode(errors='replace')
+
+
+def photo_has_music(path):
+    metadata = Path(path).parent / 'photo_music.json'
+    try:
+        return metadata.stat().st_size <= 1024 and json.loads(metadata.read_text()).get('available') is True
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+async def run_process(args, diagnostics, timeout, source, stdout=asyncio.subprocess.DEVNULL):
+    env = os.environ.copy()
+    env.setdefault('NODE_OPTIONS', '--max-old-space-size=128')
+    env.setdefault('MALLOC_ARENA_MAX', '2')
+    env.setdefault('OMP_NUM_THREADS', '1')
+    with Path(diagnostics).open('wb') as error_output:
+        process = await asyncio.create_subprocess_exec(
+            *args, stdout=stdout, stderr=error_output,
+            start_new_session=(os.name == 'posix'), env=env)
+        try:
+            await asyncio.wait_for(process.wait(), timeout)
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            if process.returncode is None:
+                try:
+                    if os.name == 'posix':
+                        os.killpg(process.pid, signal.SIGKILL)
+                    else:
+                        process.kill()
+                except ProcessLookupError:
+                    pass
+            await process.wait()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise DownloadError(f'{source} отвечает слишком долго. Попробуй позже. Ссылка сохранена.') from None
+    return process.returncode
+
+
+async def download(url, directory, cookies=None, timeout=150, *, music_video=False):
+    canonical = normalize_url(url)
+    if not canonical:
+        raise DownloadError('Неподдерживаемая ссылка.')
+    youtube = canonical.startswith('https://www.youtube.com/')
+    if youtube and music_video:
+        raise DownloadError(failure_message('Instagram', 'MUSIC_UNAVAILABLE'))
+    source = 'YouTube' if youtube else 'Instagram'
+    args = [sys.executable, '-m', 'yt_dlp', '--ignore-config', '--no-cache-dir',
+             '--no-playlist', '--playlist-items', '1', '--no-progress', '--quiet',
+             '--socket-timeout', '20', '--retries', '1', '--extractor-retries', '1',
+             '--concurrent-fragments', '1', '--buffer-size', '64K', '--no-resize-buffer',
+             '--max-filesize', str(MAX_BYTES), '-f', YOUTUBE_FORMAT,
+             '-o', str(Path(directory) / 'video.%(ext)s')]
+    if os.getenv('SSL_CERT_FILE'):
+        # Respect the trusted CA bundle supplied by the hosting environment.
+        # Certificate verification remains enabled.
+        args += ['--compat-options', 'no-certifi']
+    if youtube:
+        args += ['--js-runtimes', 'node', '--merge-output-format', 'mp4',
+                 '--postprocessor-args', 'ffmpeg:-threads 1']
+    else:
+        # yt-dlp stays out of the long-lived Telegram process, including for photos.
+        args = [sys.executable, str(Path(__file__).with_name('instagram_worker.py')),
+                 canonical, str(directory)]
+        if music_video:
+            args += ['--music-video']
+    if cookies and not youtube:
+        cookie_copy = Path(directory) / 'cookies.txt'
+        shutil.copyfile(cookies, cookie_copy)
+        cookie_copy.chmod(0o600)
+        args += ['--cookies', str(cookie_copy)]
+    if youtube:
+        args += ['--', canonical]
+    diagnostics = Path(directory) / 'download.log'
+    returncode = await run_process(args, diagnostics, timeout, source)
+    video = Path(directory) / 'video.mp4'
+    if not youtube and returncode == 0 and not video.exists():
+        for name in ('photo.jpg', 'photo.png'):
+            photo = Path(directory) / name
+            if photo.exists() and 0 < photo.stat().st_size <= MAX_PHOTO_BYTES:
+                return photo
+    if returncode != 0 or not video.exists():
+        detail = read_tail(diagnostics)
+        # Enough to distinguish the common failures, without leaking raw stderr.
+        LOG.warning('Download failed: source=%s reason=%s exit=%s',
+                    source, failure_reason(detail), returncode)
+        raise DownloadError(failure_message(source, detail))
+    if not 0 < video.stat().st_size <= MAX_BYTES:
+        raise DownloadError('Ролик пустой или больше 48 МБ. Ссылка сохранена.')
+    return video
+
+
+async def render_music(url, directory, cookies=None):
+    photo = await download(url, directory, cookies, music_video=True)
+    return await render_files(photo, Path(directory) / 'audio.bin', Path(directory) / 'music.json')
+
+
+async def render_files(photo, audio, metadata):
+    """Run FFmpeg only after the extractor has exited, with bounded local inputs."""
+    directory = Path(photo).parent
+    output = directory / 'music-video.mp4'
+    try:
+        if not (0 < Path(photo).stat().st_size <= MAX_PHOTO_BYTES
+                and 0 < Path(audio).stat().st_size <= MAX_AUDIO_BYTES
+                and Path(metadata).stat().st_size <= 1024):
+            raise ValueError
+        info = json.loads(Path(metadata).read_text())
+        start, duration = float(info['start']), float(info['duration'])
+        if not math.isfinite(start) or not 0 <= start <= 86400 or not math.isfinite(duration) or duration <= 0:
+            raise ValueError
+        duration = min(30.0, duration)
+    except (OSError, ValueError, TypeError, KeyError):
+        raise DownloadError(failure_message('Instagram', 'RENDER_FAILED')) from None
+    args = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+            '-max_alloc', '67108864', '-filter_threads', '1', '-filter_complex_threads', '1',
+            '-protocol_whitelist', 'file,pipe', '-loop', '1', '-framerate', '12',
+            '-threads', '1', '-max_pixels', '8000000', '-i', str(photo),
+            '-protocol_whitelist', 'file,pipe', '-ss', str(start), '-threads', '1', '-i', str(audio),
+            '-map', '0:v:0', '-map', '1:a:0', '-vf',
+            'scale=480:480:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1',
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'stillimage', '-crf', '28',
+            '-pix_fmt', 'yuv420p', '-threads', '1', '-c:a', 'aac', '-b:a', '96k',
+            '-t', str(duration), '-shortest', '-movflags', '+faststart', '-fs', str(MAX_RENDER_BYTES), str(output)]
+    try:
+        code = await run_process(args, directory / 'render.log', 90, 'FFmpeg')
+        if code or not output.exists() or not 0 < output.stat().st_size <= MAX_RENDER_BYTES:
+            raise ValueError
+        probe = directory / 'probe.json'
+        with probe.open('wb') as stdout:
+            code = await run_process(['ffprobe', '-v', 'error', '-show_entries',
+                'stream=codec_type,width,height:format=duration', '-of', 'json', str(output)],
+                directory / 'probe.log', 10, 'FFprobe', stdout=stdout)
+        data = json.loads(read_tail(probe, 4096))
+        streams = data['streams']
+        if (code or not 0 < float(data['format']['duration']) <= 30.2
+                or not any(s['codec_type'] == 'audio' for s in streams)
+                or not any(s['codec_type'] == 'video' and 0 < s['width'] <= 480
+                           and 0 < s['height'] <= 480 for s in streams)):
+            raise ValueError
+    except (OSError, ValueError, KeyError, TypeError):
+        LOG.warning('Music render failed: reason=render_failed')
+        raise DownloadError(failure_message('Instagram', 'RENDER_FAILED')) from None
+    return output

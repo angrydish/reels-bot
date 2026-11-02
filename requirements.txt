@@ -1,0 +1,3 @@
+python-telegram-bot[rate-limiter,socks]==22.8
+yt-dlp[default]==2026.10.21
+python-dotenv==1.2.4

@@ -1,0 +1,242 @@
+import io
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from downloader import DownloadError, download, failure_message, failure_reason, read_tail
+from instagram_worker import PhotoError, fetch, image_url, main, save_photo
+
+URL = 'https://www.instagram.com/p/DfIAJ0tCJcF/'
+IMAGE = 'https://scontent.example.cdninstagram.com/photo.jpg?signature=private'
+JPEG = b'\xff\xd8\xfftest photo'
+
+
+class PhotoTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.directory = Path(self.tmp.name)
+
+    def ydl(self, body=JPEG, headers=None):
+        response = io.BytesIO(body)
+        response.headers = headers or {}
+        return SimpleNamespace(urlopen=MagicMock(return_value=response))
+
+    def test_only_instagram_cdn_images_are_accepted(self):
+        self.assertTrue(image_url(IMAGE))
+        self.assertTrue(image_url('https://scontent.fbcdn.net/image.jpg'))
+        for url in (None, 'file:///etc/passwd', 'https://127.0.0.1/image.jpg',
+                    'https://cdninstagram.com.evil.org/photo.jpg',
+                    'https://user:secret@scontent.cdninstagram.com/photo.jpg',
+                    'https://scontent.cdninstagram.com:8443/photo.jpg'):
+            self.assertFalse(image_url(url), url)
+
+    def test_saves_jpeg_and_prefers_smaller_image(self):
+        ydl = self.ydl()
+        save_photo(ydl, {'thumbnails': [
+            {'url': IMAGE + '&large=1', 'width': 2000, 'height': 2000},
+            {'url': IMAGE, 'width': 1080, 'height': 1080},
+            {'url': IMAGE + '&tiny=1', 'width': 150, 'height': 150},
+        ]}, self.directory)
+        self.assertEqual((self.directory / 'photo.jpg').read_bytes(), JPEG)
+        request = ydl.urlopen.call_args.args[0]
+        self.assertEqual(request.url, IMAGE)
+        self.assertNotIn('Cookie', request.headers)
+
+    def test_saves_png(self):
+        body = b'\x89PNG\r\n\x1a\nphoto'
+        save_photo(self.ydl(body), {'thumbnail': IMAGE}, self.directory)
+        self.assertEqual((self.directory / 'photo.png').read_bytes(), body)
+
+    def test_no_image_or_untrusted_image_fails_without_request(self):
+        for info in ({}, {'thumbnail': 'https://evil.org/photo.jpg'}):
+            ydl = self.ydl()
+            with self.assertRaisesRegex(PhotoError, 'PHOTO_UNAVAILABLE'):
+                save_photo(ydl, info, self.directory)
+            ydl.urlopen.assert_not_called()
+
+    def test_html_instead_of_photo_is_rejected(self):
+        with self.assertRaisesRegex(PhotoError, 'PHOTO_UNAVAILABLE'):
+            save_photo(self.ydl(b'<html>login required</html>'), {'thumbnail': IMAGE}, self.directory)
+
+    def test_oversized_content_length_is_rejected_before_read(self):
+        with self.assertRaisesRegex(PhotoError, 'PHOTO_TOO_LARGE'):
+            save_photo(self.ydl(headers={'Content-Length': '10000001'}),
+                       {'thumbnail': IMAGE}, self.directory)
+
+    def test_streaming_limit_also_applies_without_content_length(self):
+        with patch('instagram_worker.MAX_PHOTO_BYTES', 8):
+            with self.assertRaisesRegex(PhotoError, 'PHOTO_TOO_LARGE'):
+                save_photo(self.ydl(), {'thumbnail': IMAGE}, self.directory)
+
+    def test_photo_is_extracted_once_without_video_processing(self):
+        ydl = self.ydl()
+        ydl.extract_info = MagicMock(return_value={'formats': [], 'thumbnail': IMAGE})
+        ydl.process_ie_result = MagicMock()
+        fetch(ydl, URL, self.directory)
+        ydl.extract_info.assert_called_once_with(URL, download=False, process=False)
+        ydl.process_ie_result.assert_not_called()
+        self.assertTrue((self.directory / 'photo.jpg').exists())
+
+    def test_first_carousel_item_can_be_a_photo(self):
+        ydl = self.ydl()
+        ydl.extract_info = MagicMock(return_value={'_type': 'playlist', 'entries': iter([
+            {'formats': [], 'thumbnail': IMAGE}, {'formats': [{'url': 'video-url'}]}
+        ])})
+        ydl.process_ie_result = MagicMock()
+        fetch(ydl, URL, self.directory)
+        ydl.process_ie_result.assert_not_called()
+        self.assertTrue((self.directory / 'photo.jpg').exists())
+
+    def test_video_uses_existing_extraction_result(self):
+        info = {'formats': [{'url': 'video-url'}], 'thumbnail': IMAGE}
+        ydl = self.ydl()
+        ydl.extract_info = MagicMock(return_value=info)
+        ydl.process_ie_result = MagicMock()
+        fetch(ydl, URL, self.directory)
+        ydl.process_ie_result.assert_called_once_with(info, download=True)
+        ydl.urlopen.assert_not_called()
+
+    def test_real_instagram_extractor_photo_metadata_is_supported(self):
+        from yt_dlp import YoutubeDL
+        from yt_dlp.extractor.instagram import InstagramIE
+
+        with YoutubeDL({'quiet': True}) as ydl:
+            info = InstagramIE(ydl)._extract_product({
+                'pk': '123456789', 'media_type': 1,
+                'image_versions2': {'candidates': [{'url': IMAGE, 'width': 1080, 'height': 1080}]},
+            })
+        self.assertEqual(info['formats'], [])
+        save_photo(self.ydl(), info, self.directory)
+        self.assertEqual((self.directory / 'photo.jpg').read_bytes(), JPEG)
+
+    def test_worker_main_with_real_ytdlp_accepts_photo_without_formats(self):
+        from yt_dlp import YoutubeDL
+
+        response = io.BytesIO(JPEG)
+        response.headers = {}
+        with patch('sys.argv', ['instagram_worker.py', URL, str(self.directory)]), \
+             patch('yt_dlp.extractor.instagram.InstagramIE._real_initialize'), \
+             patch('yt_dlp.extractor.instagram.InstagramIE._real_extract',
+                   return_value={'id': 'DfIAJ0tCJcF', 'formats': [], 'thumbnail': IMAGE}), \
+             patch.object(YoutubeDL, 'urlopen', return_value=response):
+            self.assertEqual(main(), 0)
+        self.assertEqual((self.directory / 'photo.jpg').read_bytes(), JPEG)
+
+    def test_worker_main_with_real_ytdlp_downloads_first_carousel_video(self):
+        from yt_dlp import YoutubeDL
+
+        def fake_download(filename, info, *args, **kwargs):
+            Path(filename).write_bytes(b'test mp4')
+            return True, True
+        info = {'_type': 'playlist', 'id': 'parent', 'title': 'Carousel', 'entries': [
+            {'id': 'first', 'title': 'Video', 'formats': [
+                {'url': 'https://scontent.cdninstagram.com/video.mp4', 'ext': 'mp4'}]},
+            {'id': 'second', 'formats': [], 'thumbnail': IMAGE},
+        ]}
+        with patch('sys.argv', ['instagram_worker.py', URL, str(self.directory)]), \
+             patch('yt_dlp.extractor.instagram.InstagramIE._real_initialize'), \
+             patch('yt_dlp.extractor.instagram.InstagramIE._real_extract', return_value=info), \
+             patch.object(YoutubeDL, 'dl', side_effect=fake_download) as downloader:
+            self.assertEqual(main(), 0)
+        downloader.assert_called_once()
+        self.assertEqual((self.directory / 'video.mp4').read_bytes(), b'test mp4')
+
+
+class DiagnosticTests(unittest.TestCase):
+    def test_specific_no_formats_error_does_not_blame_cookies(self):
+        detail = 'ERROR: [Instagram] DfIAJ0tCJcF: No video formats found!'
+        self.assertEqual(failure_reason(detail), 'no_video_formats')
+        self.assertIn('не обязательно ошибка cookies', failure_message('Instagram', detail))
+
+    def test_error_reasons_are_distinguishable_and_do_not_leak_secrets(self):
+        cases = {
+            'HTTP Error 429: Too Many Requests': 'rate_limit',
+            'HTTP Error 403: Forbidden': 'forbidden',
+            'HTTP Error 404: Not Found': 'not_found',
+            'The provided Instagram account cookies are no longer valid': 'invalid_cookies',
+            'does not look like a Netscape format cookies file': 'invalid_cookies',
+            'PHOTO_UNAVAILABLE': 'photo_unavailable', 'PHOTO_TOO_LARGE': 'photo_too_large',
+            'MemoryError': 'memory',
+        }
+        for detail, expected in cases.items():
+            detail += ' sessionid=secret-cookie https://private.invalid/secret-token'
+            self.assertEqual(failure_reason(detail), expected)
+            message = failure_message('Instagram', detail)
+            self.assertNotIn('secret-cookie', message)
+            self.assertNotIn('secret-token', message)
+
+    def test_digits_in_media_id_are_not_http_error(self):
+        self.assertEqual(failure_reason('ERROR: abc429xyz: No video formats found!'), 'no_video_formats')
+
+    def test_read_tail_does_not_load_entire_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'log'
+            with log.open('wb') as stream:
+                stream.truncate(1_000_000)
+                stream.seek(0, os.SEEK_END)
+                stream.write(b'No video formats found!')
+            tail = read_tail(log, 100)
+        self.assertEqual(len(tail), 100)
+        self.assertTrue(tail.endswith('No video formats found!'))
+
+
+class InstagramDownloaderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_photo_output_is_recognized(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            photo = Path(tmp) / 'photo.jpg'
+            photo.write_bytes(JPEG)
+            process = SimpleNamespace(returncode=0, wait=AsyncMock(return_value=0))
+            with patch('downloader.asyncio.create_subprocess_exec', AsyncMock(return_value=process)) as create:
+                result = await download(URL, tmp)
+            self.assertEqual(result, photo)
+            self.assertTrue(create.call_args.args[1].endswith('instagram_worker.py'))
+            self.assertEqual(create.call_args.kwargs['env']['NODE_OPTIONS'], '--max-old-space-size=128')
+
+    async def test_cookies_are_private_copy_and_original_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original = Path(tmp) / 'original.txt'
+            original.write_text('private session')
+            target = Path(tmp) / 'download'
+            target.mkdir()
+            (target / 'video.mp4').write_bytes(b'mp4')
+            process = SimpleNamespace(returncode=0, wait=AsyncMock(return_value=0))
+            with patch('downloader.asyncio.create_subprocess_exec', AsyncMock(return_value=process)) as create:
+                await download(URL, target, cookies=original)
+            self.assertIn('--cookies', create.call_args.args)
+            cookie_copy = target / 'cookies.txt'
+            self.assertEqual(cookie_copy.read_text(), 'private session')
+            self.assertEqual(cookie_copy.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(original.read_text(), 'private session')
+
+    async def test_failure_log_shows_reason_but_not_raw_secrets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            async def create(*args, **kwargs):
+                kwargs['stderr'].write(b'ERROR: No video formats found! sessionid=secret-cookie https://private.invalid/token')
+                kwargs['stderr'].flush()
+                return SimpleNamespace(returncode=1, wait=AsyncMock(return_value=1))
+            with patch('downloader.asyncio.create_subprocess_exec', create):
+                with self.assertLogs('reels_bot.download', level='WARNING') as logs:
+                    with self.assertRaises(DownloadError):
+                        await download(URL, tmp)
+            output = '\n'.join(logs.output)
+            self.assertIn('reason=no_video_formats', output)
+            self.assertNotIn('secret-cookie', output)
+            self.assertNotIn('private.invalid', output)
+
+    async def test_cancellation_kills_process_and_propagates(self):
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            process = SimpleNamespace(returncode=None, pid=999, wait=AsyncMock(return_value=None))
+            async def cancel(awaitable, timeout):
+                await awaitable
+                raise asyncio.CancelledError
+            with patch('downloader.asyncio.create_subprocess_exec', AsyncMock(return_value=process)), \
+                 patch('downloader.asyncio.wait_for', cancel), patch('downloader.os.killpg') as kill:
+                with self.assertRaises(asyncio.CancelledError):
+                    await download(URL, tmp)
+                kill.assert_called_once()

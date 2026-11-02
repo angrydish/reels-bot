@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+data/
+cookies*.txt
+secrets/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm

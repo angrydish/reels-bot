@@ -1,0 +1,167 @@
+"""Разбор ссылок и постоянное состояние бота."""
+import re
+import sqlite3
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+HOSTS = {'instagram.com', 'www.instagram.com', 'm.instagram.com',
+         'kkinstagram.com', 'www.kkinstagram.com'}
+YOUTUBE_HOSTS = {'youtube.com', 'www.youtube.com', 'm.youtube.com'}
+SHORTS_PATTERN = re.compile(r'/shorts/([A-Za-z0-9_-]{11})/?$')
+URL_PATTERN = re.compile(r'https?://[^\s<>]+', re.IGNORECASE)
+PATH_PATTERN = re.compile(r'/(?P<kind>reel|reels|p)/(?P<code>[A-Za-z0-9_-]{1,64})/?$')
+REACTIONS = ('🔥', '😂', '❤️', '💩')
+CACHE_LIMIT = 256
+
+
+def normalize_url(raw):
+    try:
+        parts = urlsplit(raw.rstrip('.,!?;:)]}'))
+        if parts.scheme not in ('http', 'https') or parts.hostname not in HOSTS | YOUTUBE_HOSTS:
+            return None
+        if parts.username or parts.password or parts.port is not None:
+            return None
+        if parts.hostname in YOUTUBE_HOSTS:
+            match = SHORTS_PATTERN.fullmatch(parts.path)
+            return f'https://www.youtube.com/shorts/{match[1]}/' if match else None
+        match = PATH_PATTERN.fullmatch(parts.path)
+        if not match:
+            return None
+        kind = 'p' if match['kind'] == 'p' else 'reel'
+        return f"https://www.instagram.com/{kind}/{match['code']}/"
+    except ValueError:
+        return None
+
+
+def extract_urls(text, hidden_urls=()):
+    result = []
+    for raw in [*URL_PATTERN.findall(text), *hidden_urls]:
+        url = normalize_url(raw)
+        if url and url not in result:
+            result.append(url)
+    return result
+
+
+def only_links(text):
+    """Никогда не удалять авторский текст, вложения и чужие ссылки."""
+    matches = list(URL_PATTERN.finditer(text))
+    return bool(matches) and all(normalize_url(m[0]) for m in matches) and not URL_PATTERN.sub('', text).strip()
+
+
+class Store:
+    def __init__(self, path):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path)
+        self.db.execute('PRAGMA journal_mode=WAL')
+        self.db.execute('PRAGMA cache_size=-1024')
+        self.db.executescript('''
+            CREATE TABLE IF NOT EXISTS settings(chat INTEGER PRIMARY KEY, auto_delete INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS videos(chat INTEGER, message INTEGER, PRIMARY KEY(chat,message));
+            CREATE TABLE IF NOT EXISTS votes(chat INTEGER, message INTEGER, user INTEGER, reaction INTEGER,
+                PRIMARY KEY(chat,message,user));
+            CREATE TABLE IF NOT EXISTS sent(chat INTEGER, source INTEGER, url TEXT,
+                kind TEXT NOT NULL DEFAULT 'video', PRIMARY KEY(chat,source,url));
+            CREATE TABLE IF NOT EXISTS media_cache(chat INTEGER, url TEXT, file_id TEXT NOT NULL,
+                kind TEXT NOT NULL, used_at INTEGER NOT NULL, music INTEGER,
+                PRIMARY KEY(chat,url));
+            CREATE TABLE IF NOT EXISTS music_actions(chat INTEGER, message INTEGER, url TEXT NOT NULL,
+                author TEXT NOT NULL, result INTEGER, PRIMARY KEY(chat,message));
+        ''')
+        # Migrate existing databases without touching votes, settings or sent URLs.
+        if 'kind' not in {row[1] for row in self.db.execute('PRAGMA table_info(sent)')}:
+            with self.db:
+                self.db.execute("ALTER TABLE sent ADD COLUMN kind TEXT NOT NULL DEFAULT 'video'")
+        if 'music' not in {row[1] for row in self.db.execute('PRAGMA table_info(media_cache)')}:
+            with self.db:
+                self.db.execute('ALTER TABLE media_cache ADD COLUMN music INTEGER')
+
+    def auto_delete(self, chat):
+        row = self.db.execute('SELECT auto_delete FROM settings WHERE chat=?', (chat,)).fetchone()
+        return bool(row and row[0])
+
+    def set_auto_delete(self, chat, enabled):
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO settings VALUES (?,?)', (chat, int(enabled)))
+
+    def register(self, chat, message):
+        with self.db:
+            self.db.execute('INSERT OR IGNORE INTO videos VALUES (?,?)', (chat, message))
+
+    def toggle_vote(self, chat, message, user, reaction):
+        if reaction not in range(len(REACTIONS)):
+            return None
+        if not self.db.execute('SELECT 1 FROM videos WHERE chat=? AND message=?', (chat, message)).fetchone():
+            return None
+        with self.db:
+            row = self.db.execute('SELECT reaction FROM votes WHERE chat=? AND message=? AND user=?',
+                                  (chat, message, user)).fetchone()
+            if row and row[0] == reaction:
+                self.db.execute('DELETE FROM votes WHERE chat=? AND message=? AND user=?', (chat, message, user))
+            else:
+                self.db.execute('INSERT OR REPLACE INTO votes VALUES (?,?,?,?)', (chat, message, user, reaction))
+        return self.counts(chat, message)
+
+    def counts(self, chat, message):
+        counts = [0] * len(REACTIONS)
+        for reaction, count in self.db.execute('SELECT reaction,COUNT(*) FROM votes WHERE chat=? AND message=? GROUP BY reaction', (chat, message)):
+            counts[reaction] = count
+        return counts
+
+    def was_sent(self, chat, source, url):
+        return bool(self.db.execute('SELECT 1 FROM sent WHERE chat=? AND source=? AND url=?', (chat, source, url)).fetchone())
+
+    def sent_kind(self, chat, source, url):
+        row = self.db.execute('SELECT kind FROM sent WHERE chat=? AND source=? AND url=?',
+                              (chat, source, url)).fetchone()
+        return row[0] if row else None
+
+    def mark_sent(self, chat, source, url, kind='video'):
+        with self.db:
+            self.db.execute('INSERT OR IGNORE INTO sent(chat,source,url,kind) VALUES (?,?,?,?)',
+                            (chat, source, url, kind))
+
+    def cached_media(self, chat, url):
+        # Do not reuse authenticated/private content across different chats.
+        row = self.db.execute('SELECT file_id,kind FROM media_cache WHERE chat=? AND url=?',
+                              (chat, url)).fetchone()
+        if row:
+            with self.db:
+                self.db.execute('UPDATE media_cache SET used_at=? WHERE chat=? AND url=?',
+                                (time.time_ns(), chat, url))
+        return row
+
+    def cache_media(self, chat, url, file_id, kind, music=False):
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO media_cache VALUES (?,?,?,?,?,?)',
+                            (chat, url, file_id, kind, time.time_ns(), int(music)))
+            self.db.execute('''DELETE FROM media_cache WHERE rowid IN (
+                SELECT rowid FROM media_cache ORDER BY used_at DESC,rowid DESC LIMIT -1 OFFSET ?
+            )''', (CACHE_LIMIT,))
+
+    def forget_cached_media(self, chat, url):
+        with self.db:
+            self.db.execute('DELETE FROM media_cache WHERE chat=? AND url=?', (chat, url))
+
+    def cached_music(self, chat, url):
+        row = self.db.execute('SELECT music FROM media_cache WHERE chat=? AND url=?', (chat, url)).fetchone()
+        # NULL marks an old cached photo whose music metadata has not been checked yet.
+        return bool(row[0]) if row and row[0] is not None else None
+
+    def register_music(self, chat, message, url, author):
+        with self.db:
+            self.db.execute('INSERT OR IGNORE INTO music_actions VALUES (?,?,?,?,NULL)',
+                            (chat, message, url, author))
+
+    def music_action(self, chat, message):
+        return self.db.execute('SELECT url,author,result FROM music_actions WHERE chat=? AND message=?',
+                               (chat, message)).fetchone()
+
+    def finish_music(self, chat, message, result):
+        with self.db:
+            self.db.execute('UPDATE music_actions SET result=? WHERE chat=? AND message=?',
+                            (result, chat, message))
+            self.db.execute('INSERT OR IGNORE INTO videos VALUES (?,?)', (chat, result))
+
+    def close(self):
+        self.db.close()

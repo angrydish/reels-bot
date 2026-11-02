@@ -1,0 +1,257 @@
+import asyncio
+import io
+import json
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+import wave
+import zlib
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from downloader import DownloadError, download, photo_has_music, render_files, render_music
+from instagram_worker import PhotoError, extract_music, fetch, instagram_extractor, save_audio
+
+URL = 'https://www.instagram.com/p/DfIAJ0tCJcF/'
+IMAGE = 'https://scontent.cdninstagram.com/photo.jpg'
+AUDIO = 'https://scontent.cdninstagram.com/audio.m4a?secret=signature'
+
+
+def product_music(start=2000, duration=45000, url=AUDIO):
+    return {'music_metadata': {'music_info': {
+        'music_asset_info': {'progressive_download_url': url},
+        'music_consumption_info': {'audio_start_time_in_ms': start, 'duration_in_ms': duration},
+    }}}
+
+
+def response(body, headers=None):
+    stream = io.BytesIO(body)
+    stream.headers = headers or {}
+    return stream
+
+
+class MusicExtractionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.directory = Path(self.tmp.name)
+
+    def test_track_segment_is_preserved_and_duration_capped(self):
+        self.assertEqual(extract_music(product_music()), {'url': AUDIO, 'start': 2.0, 'duration': 30})
+        self.assertEqual(extract_music(product_music(duration=5000))['duration'], 5.0)
+
+    def test_clips_original_sound_is_supported(self):
+        data = {'clips_metadata': {'original_sound_info': {'progressive_download_url': AUDIO,
+                                                          'consumption_info': {}}}}
+        self.assertEqual(extract_music(data), {'url': AUDIO, 'start': 0, 'duration': 30})
+        data['clips_metadata']['original_sound_info']['audio_asset_start_time_in_ms'] = 2500
+        self.assertEqual(extract_music(data)['start'], 2.5)
+
+    def test_no_substitute_audio_or_untrusted_urls(self):
+        for data in ({}, {'audio_url': AUDIO}, product_music(url='https://evil.org/audio.m4a'),
+                     product_music(url='file:///etc/passwd'), product_music(start=-1),
+                     product_music(start='NaN'), product_music(duration='Infinity'),
+                     product_music(duration=-10)):
+            self.assertIsNone(extract_music(data), data)
+
+    def test_muted_track_does_not_get_button(self):
+        data = product_music()
+        data['music_metadata']['music_info']['music_consumption_info']['should_mute_audio'] = True
+        self.assertIsNone(extract_music(data))
+
+    def test_real_extractor_preserves_music_metadata(self):
+        from yt_dlp import YoutubeDL
+
+        raw = {'pk': '123456789', 'media_type': 1,
+               'image_versions2': {'candidates': [{'url': IMAGE, 'width': 1080, 'height': 1080}]},
+               **product_music()}
+        with YoutubeDL({'quiet': True}, auto_init=False) as ydl:
+            extractor = instagram_extractor()
+            extractor.set_downloader(ydl)
+            info = extractor._extract_product(raw)
+        self.assertEqual(info['_photo_music']['url'], AUDIO)
+
+    def test_second_carousel_item_music_is_not_used_for_first_photo(self):
+        from yt_dlp import YoutubeDL
+
+        raw = {'pk': '123456789', 'carousel_media': [
+            {'pk': '1', 'image_versions2': {'candidates': [{'url': IMAGE}]}},
+            {'pk': '2', **product_music()},
+        ]}
+        with YoutubeDL({'quiet': True}, auto_init=False) as ydl:
+            extractor = instagram_extractor()
+            extractor.set_downloader(ydl)
+            info = extractor._extract_product(raw)
+        self.assertNotIn('_photo_music', info['entries'][0])
+
+    def test_initial_photo_does_not_download_audio(self):
+        ydl = SimpleNamespace(extract_info=MagicMock(return_value={
+            'formats': [], 'thumbnail': IMAGE, '_photo_music': extract_music(product_music())}),
+            urlopen=MagicMock(return_value=response(b'\xff\xd8\xffphoto')))
+        fetch(ydl, URL, self.directory)
+        ydl.urlopen.assert_called_once()
+        self.assertTrue(photo_has_music(self.directory / 'photo.jpg'))
+        self.assertFalse((self.directory / 'audio.bin').exists())
+        self.assertNotIn('signature', (self.directory / 'photo_music.json').read_text())
+
+    def test_audio_is_downloaded_only_in_music_mode(self):
+        ydl = SimpleNamespace(extract_info=MagicMock(return_value={
+            'formats': [], 'thumbnail': IMAGE, '_photo_music': extract_music(product_music())}),
+            urlopen=MagicMock(side_effect=[response(b'\xff\xd8\xffphoto'), response(b'audio')]))
+        fetch(ydl, URL, self.directory, music_video=True)
+        self.assertEqual(ydl.urlopen.call_count, 2)
+        self.assertEqual((self.directory / 'audio.bin').read_bytes(), b'audio')
+        metadata = json.loads((self.directory / 'music.json').read_text())
+        self.assertEqual(metadata, {'start': 2.0, 'duration': 30})
+        self.assertNotIn('signature', (self.directory / 'music.json').read_text())
+
+    def test_unavailable_music_preserves_downloaded_photo(self):
+        ydl = SimpleNamespace(extract_info=MagicMock(return_value={'formats': [], 'thumbnail': IMAGE}),
+                              urlopen=MagicMock(return_value=response(b'\xff\xd8\xffphoto')))
+        with self.assertRaisesRegex(PhotoError, 'MUSIC_UNAVAILABLE'):
+            fetch(ydl, URL, self.directory, music_video=True)
+        self.assertTrue((self.directory / 'photo.jpg').exists())
+
+    def test_audio_size_is_bounded_with_and_without_header(self):
+        for headers in ({'Content-Length': '8000001'}, {}):
+            ydl = SimpleNamespace(urlopen=MagicMock(return_value=response(b'oversized audio', headers)))
+            with patch('instagram_worker.MAX_AUDIO_BYTES', 4):
+                with self.assertRaisesRegex(PhotoError, 'MUSIC_TOO_LARGE'):
+                    save_audio(ydl, extract_music(product_music()), self.directory)
+
+    def test_audio_url_is_validated_before_request(self):
+        ydl = SimpleNamespace(urlopen=MagicMock())
+        with self.assertRaisesRegex(PhotoError, 'MUSIC_UNAVAILABLE'):
+            save_audio(ydl, {'url': 'https://evil.org/audio'}, self.directory)
+        ydl.urlopen.assert_not_called()
+
+    def test_invalid_sidecar_does_not_show_button(self):
+        photo = self.directory / 'photo.jpg'
+        sidecar = self.directory / 'photo_music.json'
+        self.assertFalse(photo_has_music(photo))
+        for content in ('bad json', '[]', '{"available": "true"}', '{"available": false}', ' ' * 1025):
+            sidecar.write_text(content)
+            self.assertFalse(photo_has_music(photo))
+
+
+class MusicDownloadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_click_uses_separate_worker_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            photo = Path(tmp) / 'photo.jpg'
+            photo.write_bytes(b'\xff\xd8\xffphoto')
+            process = SimpleNamespace(returncode=0, wait=AsyncMock(return_value=0))
+            with patch('downloader.asyncio.create_subprocess_exec', AsyncMock(return_value=process)) as create:
+                self.assertEqual(await download(URL, tmp, music_video=True), photo)
+            self.assertIn('--music-video', create.call_args.args)
+
+    async def test_youtube_cannot_enter_music_mode(self):
+        with patch('downloader.run_process', AsyncMock()) as run:
+            with self.assertRaises(DownloadError):
+                await download('https://www.youtube.com/shorts/BGQWPY4IigY/', '.', music_video=True)
+        run.assert_not_awaited()
+
+    async def test_extract_process_finishes_before_render_starts(self):
+        events = []
+        async def assets(url, directory, cookies, **kwargs):
+            events.append('assets finished')
+            self.assertTrue(kwargs['music_video'])
+            return Path(directory) / 'photo.jpg'
+        async def render(photo, audio, metadata):
+            self.assertEqual(events, ['assets finished'])
+            events.append('render')
+            return Path(photo).parent / 'music-video.mp4'
+        with patch('downloader.download', assets), patch('downloader.render_files', render):
+            await render_music(URL, '/unused')
+        self.assertEqual(events, ['assets finished', 'render'])
+
+    async def test_invalid_duration_does_not_start_ffmpeg(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            photo, audio, metadata = [Path(tmp) / name for name in ('photo.jpg', 'audio.bin', 'music.json')]
+            photo.write_bytes(b'photo')
+            audio.write_bytes(b'audio')
+            for duration in (-1, float('nan'), float('inf')):
+                metadata.write_text(json.dumps({'start': 0, 'duration': duration}))
+                with patch('downloader.run_process', AsyncMock()) as run:
+                    with self.assertRaises(DownloadError):
+                        await render_files(photo, audio, metadata)
+                run.assert_not_awaited()
+
+    async def test_render_cancellation_is_not_swallowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            photo, audio, metadata = [Path(tmp) / name for name in ('photo.jpg', 'audio.bin', 'music.json')]
+            photo.write_bytes(b'photo')
+            audio.write_bytes(b'audio')
+            metadata.write_text('{"start": 0, "duration": 1}')
+            with patch('downloader.run_process', AsyncMock(side_effect=asyncio.CancelledError)):
+                with self.assertRaises(asyncio.CancelledError):
+                    await render_files(photo, audio, metadata)
+
+
+def png(width=16, height=24):
+    def chunk(kind, payload):
+        return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', zlib.crc32(kind + payload))
+    return (b'\x89PNG\r\n\x1a\n'
+            + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress((b'\0' + b'\xff\0\0' * width) * height)) + chunk(b'IEND', b''))
+
+
+@unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg/FFprobe required; run in Docker')
+class RealRenderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_real_jpeg_and_m4a_inputs_are_supported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / 'photo.png').write_bytes(png())
+            with wave.open(str(directory / 'source.wav'), 'wb') as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(22050)
+                wav.writeframes(b'\0\0' * 22050 * 3)
+            for args in (
+                ['-i', str(directory / 'photo.png'), '-frames:v', '1', '-threads', '1', str(directory / 'photo.jpg')],
+                ['-i', str(directory / 'source.wav'), '-c:a', 'aac', '-threads', '1', str(directory / 'audio.m4a')],
+            ):
+                subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-threads', '1', *args],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
+            (directory / 'music.json').write_text('{"start":1,"duration":1}')
+            video = await render_files(directory / 'photo.jpg', directory / 'audio.m4a', directory / 'music.json')
+            self.assertGreater(video.stat().st_size, 0)
+
+    async def test_real_30_second_mp4_has_both_streams_and_small_dimensions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            photo, audio, metadata = [Path(tmp) / name for name in ('photo.png', 'audio.bin', 'music.json')]
+            photo.write_bytes(png())
+            with wave.open(str(audio), 'wb') as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(22050)
+                wav.writeframes(b'\0\0' * 22050 * 35)
+            metadata.write_text('{"start": 2, "duration": 60}')
+            output = await render_files(photo, audio, metadata)
+            data = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-show_streams',
+                '-show_format', '-of', 'json', str(output)]))
+            self.assertGreater(float(data['format']['duration']), 29)
+            self.assertLessEqual(float(data['format']['duration']), 30.2)
+            video = next(s for s in data['streams'] if s['codec_type'] == 'video')
+            self.assertEqual(video['codec_name'], 'h264')
+            self.assertLessEqual(max(video['width'], video['height']), 480)
+            self.assertEqual(video['r_frame_rate'], '12/1')
+            self.assertTrue(any(s['codec_type'] == 'audio' for s in data['streams']))
+            self.assertLess(output.stat().st_size, 16_000_000)
+
+    async def test_empty_audio_segment_is_not_sent_as_silent_video(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            photo, audio, metadata = [Path(tmp) / name for name in ('photo.png', 'audio.bin', 'music.json')]
+            photo.write_bytes(png())
+            with wave.open(str(audio), 'wb') as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(22050)
+                wav.writeframes(b'\0\0' * 22050)
+            metadata.write_text('{"start": 10, "duration": 1}')
+            with self.assertLogs('reels_bot.download', level='WARNING'):
+                with self.assertRaises(DownloadError):
+                    await render_files(photo, audio, metadata)
+            self.assertTrue(photo.exists())
