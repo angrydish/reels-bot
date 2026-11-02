@@ -9,6 +9,12 @@ from urllib.parse import urlsplit
 HOSTS = {'instagram.com', 'www.instagram.com', 'm.instagram.com',
          'kkinstagram.com', 'www.kkinstagram.com'}
 YOUTUBE_HOSTS = {'youtube.com', 'www.youtube.com', 'm.youtube.com'}
+TIKTOK_HOSTS = {'tiktok.com', 'www.tiktok.com', 'm.tiktok.com'}
+TIKTOK_SHORT_HOSTS = {'vt.tiktok.com', 'vm.tiktok.com'}
+TIKTOK_VIDEO_PATTERN = re.compile(r'/@([A-Za-z0-9_.-]{1,32})/video/([0-9]{15,22})/?$')
+TIKTOK_SHARE_PATTERN = re.compile(r'/(?:share/video|embed)/([0-9]{15,22})/?$')
+TIKTOK_CODE_PATTERN = re.compile(r'/([A-Za-z0-9_-]{4,64})/?$')
+TIKTOK_T_PATTERN = re.compile(r'/t/([A-Za-z0-9_-]{4,64})/?$')
 SHORTS_PATTERN = re.compile(r'/shorts/([A-Za-z0-9_-]{11})/?$')
 URL_PATTERN = re.compile(r'https?://[^\s<>]+', re.IGNORECASE)
 PATH_PATTERN = re.compile(r'/(?P<kind>reel|reels|p)/(?P<code>[A-Za-z0-9_-]{1,64})/?$')
@@ -20,13 +26,26 @@ CACHE_VERSION = 2  # Earlier Instagram caches may contain only the first carouse
 def normalize_url(raw):
     try:
         parts = urlsplit(raw.rstrip('.,!?;:)]}'))
-        if parts.scheme not in ('http', 'https') or parts.hostname not in HOSTS | YOUTUBE_HOSTS:
+        if (parts.scheme not in ('http', 'https')
+                or parts.hostname not in HOSTS | YOUTUBE_HOSTS | TIKTOK_HOSTS | TIKTOK_SHORT_HOSTS):
             return None
         if parts.username or parts.password or parts.port is not None:
             return None
         if parts.hostname in YOUTUBE_HOSTS:
             match = SHORTS_PATTERN.fullmatch(parts.path)
             return f'https://www.youtube.com/shorts/{match[1]}/' if match else None
+        if parts.hostname in TIKTOK_SHORT_HOSTS:
+            match = TIKTOK_CODE_PATTERN.fullmatch(parts.path)
+            return f'https://{parts.hostname}/{match[1]}/' if match else None
+        if parts.hostname in TIKTOK_HOSTS:
+            match = TIKTOK_VIDEO_PATTERN.fullmatch(parts.path)
+            if match:
+                return f'https://www.tiktok.com/@{match[1]}/video/{match[2]}/'
+            match = TIKTOK_SHARE_PATTERN.fullmatch(parts.path)
+            if match:
+                return f'https://www.tiktok.com/share/video/{match[1]}/'
+            match = TIKTOK_T_PATTERN.fullmatch(parts.path)
+            return f'https://www.tiktok.com/t/{match[1]}/' if match else None
         match = PATH_PATTERN.fullmatch(parts.path)
         if not match:
             return None

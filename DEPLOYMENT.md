@@ -22,7 +22,7 @@
 - Linux **x86_64 / amd64** (`uname -m`). Для ARM сначала нужно изменить и проверить сборку: текущий workflow собирает amd64.
 - Docker Engine, Docker Compose V2 (рекомендуется 2.20+), Python 3.10+, sudo, OpenSSH.
 - Минимум **2 ГиБ свободного диска перед обновлением**, место для двух образов и резервных копий. Образ с FFmpeg/Node.js занимает заметное место на диске, но все библиотеки постоянно в RAM не загружаются.
-- Исходящий HTTPS к GHCR/GitHub и сервисам бота; входящий доступ GitHub-hosted runner к SSH-порту. Домен, HTTP-порт и webhook не нужны.
+- Исходящий HTTPS к GHCR/GitHub, Telegram, Instagram, YouTube, TikTok и их CDN; входящий доступ GitHub-hosted runner к SSH-порту. Домен, HTTP-порт и webhook не нужны.
 - Не устанавливай self-hosted Actions runner на эту VPS. Swap может помочь Docker при распаковке, но скрипт настройки ОС/firewall/swap не меняет.
 
 ## 1. Подготовить сервер один раз
