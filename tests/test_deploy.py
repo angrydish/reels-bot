@@ -36,8 +36,11 @@ class FakeDocker:
         if args[0] == 'pull' and self.fail_pull:
             raise subprocess.CalledProcessError(1, command, stderr=TOKEN)
         if args[:2] == ['image', 'inspect']:
-            healthy = self.new_health if args[-1] == IMAGE else self.previous_health
-            output = json.dumps({'Test': ['CMD', 'python', 'healthcheck.py']} if healthy else None)
+            if '{{.Id}}' in args:
+                output = 'sha256:' + 'a' * 64 if args[-1] == IMAGE else args[-1]
+            else:
+                healthy = self.new_health if args[-1] == IMAGE else self.previous_health
+                output = json.dumps({'Test': ['CMD', 'python', 'healthcheck.py']} if healthy else None)
         elif args[0] == 'inspect':
             if args[2] == '{{.Image}}':
                 output = self.image
@@ -171,6 +174,38 @@ class DeployTests(unittest.TestCase):
             with self.assertRaisesRegex(DeploymentError, 'already running'):
                 with deployment_lock(self.root):
                     pass
+
+    def test_same_release_retry_preserves_distinct_rollback_image(self):
+        state = self.root / '.deployment'
+        state.mkdir()
+        (state / 'current.json').write_text(json.dumps({'image': IMAGE, 'previous_image': OLD}))
+        runner = FakeDocker()
+        runner.image = 'sha256:' + 'a' * 64
+        self.deployer(runner).deploy(IMAGE, 'angrydish', TOKEN)
+        self.assertEqual(json.loads((state / 'current.json').read_text())['previous_image'], OLD)
+
+    def test_failed_rollout_never_runs_cleanup(self):
+        deployer = self.deployer(FakeDocker(healthy=False))
+        with patch.object(deployer, 'cleanup_images') as cleanup:
+            with self.assertRaises(DeploymentError):
+                deployer.deploy(IMAGE, 'angrydish', TOKEN)
+            cleanup.assert_not_called()
+
+    def test_same_canonical_image_via_another_reference_keeps_rollback_slot(self):
+        state = self.root / '.deployment'
+        state.mkdir()
+        (state / 'current.json').write_text(json.dumps({'image': IMAGE, 'previous_image': OLD}))
+        alias = 'ghcr.io/angrydish/reels-bot@sha256:' + 'd' * 64
+        current = 'sha256:' + 'a' * 64
+        self.assertEqual(self.deployer(FakeDocker()).retained_previous(alias, current, current), OLD)
+
+    def test_cleanup_failure_does_not_rollback_a_healthy_release(self):
+        runner = FakeDocker()
+        deployer = self.deployer(runner)
+        with patch.object(deployer, 'cleanup_images', side_effect=DeploymentError('inventory failed')):
+            deployer.deploy(IMAGE, 'angrydish', TOKEN)
+        self.assertEqual(runner.image, IMAGE)
+        self.assertTrue((self.root / '.deployment/current.json').exists())
 
 
 class DispatchTests(unittest.TestCase):

@@ -1,5 +1,12 @@
 # Результаты проверки
 
+## 3 ноября 2026: ограниченное хранение Docker-образов
+
+- На VPS адресно удалён устаревший digest `4a3ebc1c51be…`; текущий `v1.0.1` и rollback `v1.0.0` оставлены. Проверены неизменность container ID, времени запуска и счётчиков рестартов всех контейнеров, а также healthy бота. Чужие образы, включая неиспользуемый Valkey, не удалялись.
+- По `df` после удаления освободилось **147 456 байт**, а не гигабайт: базовые слои разделяются с оставшимися образами. Docker 29/containerd повторяет digest в `RepoTags`; этот фактический формат учтён в retention и отдельном regression-тесте.
+- Добавлены 17 проверок retention: current/previous, сохранение distinct rollback при повторной установке и alias того же canonical image ID, образы остановленных контейнеров, чужие repository/aliases, ручные теги, source labels, неоднозначные digest, ошибки инвентаризации/удаления, отсутствие cleanup на проваленном rollout и отсутствие rollback при ошибке cleanup. Sandbox не обращается к production image inventory; smoke дополнительно требует настоящую попытку запуска плохого образа, а не отказ только в preflight.
+- Все 200 тестов прошли в ограниченном Docker-образе; на хосте шесть FFmpeg-проверок пропускаются без FFmpeg. Дальнейшая проверка полного образа выполняется обязательным CI до merge и release workflow после него. Новый root-owned entrypoint устанавливается на VPS отдельно от образа, без перезапуска Docker.
+
 ## 3 ноября 2026: первый полный версионированный выпуск
 
 - [PR #1](https://github.com/angrydish/reels-bot/pull/1) прошёл обязательные проверки и слит squash merge без обхода защиты. [Release and deploy 41501579475](https://github.com/angrydish/reels-bot/actions/runs/41501579475) автоматически выпустил и установил [v1.0.0](https://github.com/angrydish/reels-bot/releases/tag/v1.0.0), commit `74345e902bea89c23d792a6ca0f77e1ec29b34b0`.
