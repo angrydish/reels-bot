@@ -1,5 +1,13 @@
 # Результаты проверки
 
+## 3 ноября 2026: первый полный версионированный выпуск
+
+- [PR #1](https://github.com/angrydish/reels-bot/pull/1) прошёл обязательные проверки и слит squash merge без обхода защиты. [Release and deploy 41501579475](https://github.com/angrydish/reels-bot/actions/runs/41501579475) автоматически выпустил и установил [v1.0.0](https://github.com/angrydish/reels-bot/releases/tag/v1.0.0), commit `74345e902bea89c23d792a6ca0f77e1ec29b34b0`.
+- Проверены `immutable=true`, четыре файла релиза и SHA256 digest каждого. GHCR-образ `ghcr.io/angrydish/reels-bot@sha256:997f10b787b1b3b9582c37bfd0252b90ed2c6d89f9e9c3111d4fc0dbf840093c` развёрнут без пересборки; на VPS совпали version/revision labels, healthcheck и реальный polling успешны, рестартов нет.
+- GitHub deployment `production` привязан к `v1.0.0` и точному commit. Amnezia и skyhopper сохранили container ID, время запуска и счётчик рестартов относительно состояния непосредственно перед этим rollout. Skyhopper до начала rollout уже имел новое время запуска; в рамках настройки релизов его не перезапускали.
+- Настоящий [повторный запуск 41502327016](https://github.com/angrydish/reels-bot/actions/runs/41502327016) переиспользовал образ `v1.0.0` по digest, пропустил сборку, заново выполнил тесты и принял неизменные файлы immutable релиза. `deploy=false` оставил production deployment пропущенным.
+- Обнаружено некритичное runner-only предупреждение Buildx post-action: раннее удаление общего Docker config убирало и метаданные builder. Patch `1.0.1` изолирует registry config и применяет его только к login/pull/push, не к Buildx. Производственные scripts, Compose и схема SQLite не меняются.
+
 ## 3 ноября 2026: версионированные релизы и PR-only разработка
 
 - До первого merge релизной инфраструктуры все **183 теста** прошли в Docker с 1 CPU / 384 МиБ, без сети, с read-only rootfs, сброшенными capabilities и `no-new-privileges`. Локально шесть FFmpeg-тестов пропускаются без FFmpeg на хосте. Проверены OCI labels локально собранного образа и настоящий Docker rollout/rollback в одноразовом проекте.

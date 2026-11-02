@@ -72,7 +72,9 @@ jobs:
         run: |
           python3 deploy/package_privacy.py --allow-missing
           CONFIG=$(mktemp -d "$RUNNER_TEMP/reels-registry.XXXXXX")
-          echo "DOCKER_CONFIG=$CONFIG" >> "$GITHUB_ENV"
+          # Keep registry credentials separate from Buildx's default configuration.
+          # Its post-action still needs the builder metadata after our cleanup.
+          echo "REGISTRY_CONFIG=$CONFIG" >> "$GITHUB_ENV"
           printf '%s' "$REGISTRY_TOKEN" | DOCKER_CONFIG="$CONFIG" docker login ghcr.io -u "$REGISTRY_ACTOR" --password-stdin
       - name: Check whether this immutable version already has an image
         id: existing
@@ -96,7 +98,7 @@ jobs:
         env:
           EXISTING: ${{ steps.existing.outputs.image }}
         run: |
-          docker pull "$EXISTING"
+          DOCKER_CONFIG="$REGISTRY_CONFIG" docker pull "$EXISTING"
           docker tag "$EXISTING" "$IMAGE"
       - name: Verify image version, revision and release identity
         run: python3 tools/release.py verify-image --image "$IMAGE"
@@ -109,7 +111,7 @@ jobs:
           EXISTING: ${{ steps.existing.outputs.image }}
         run: |
           if [[ -z "$EXISTING" ]]; then
-            docker push "$IMAGE"
+            DOCKER_CONFIG="$REGISTRY_CONFIG" docker push "$IMAGE"
             DIGEST=$(docker image inspect "$IMAGE" --format '{{index .RepoDigests 0}}')
           else
             DIGEST=$EXISTING
@@ -120,8 +122,8 @@ jobs:
       - name: Remove temporary registry credentials
         if: always()
         run: |
-          if [[ -n "${DOCKER_CONFIG:-}" && "$DOCKER_CONFIG" == "$RUNNER_TEMP"/reels-registry.* ]]; then
-            rm -rf "$DOCKER_CONFIG"
+          if [[ -n "${REGISTRY_CONFIG:-}" && "$REGISTRY_CONFIG" == "$RUNNER_TEMP"/reels-registry.* ]]; then
+            rm -rf "$REGISTRY_CONFIG"
           fi
 
   deploy:
