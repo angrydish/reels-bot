@@ -13,3 +13,4 @@ backups/
 .deployment/
 .deploy.lock
 tmp/
+dist/

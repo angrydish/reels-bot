@@ -1,0 +1,187 @@
+name: Release and deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Also deploy the published release to production
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: reels-bot-release-main
+  cancel-in-progress: false
+
+jobs:
+  eligibility:
+    name: Release eligibility
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      version: ${{ steps.guard.outputs.version }}
+      tag: ${{ steps.guard.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a merged PR, reviewed version and changelog
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release.py guard
+
+  publish:
+    name: Publish versioned release
+    needs: eligibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      pull-requests: read
+      packages: write
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
+      image: ${{ steps.release.outputs.image }}
+      url: ${{ steps.release.outputs.url }}
+    env:
+      IMAGE: ghcr.io/angrydish/reels-bot:${{ needs.eligibility.outputs.tag }}
+      REGISTRY_TOKEN: ${{ github.token }}
+      REGISTRY_ACTOR: ${{ github.actor }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a private package and authenticate temporarily
+        run: |
+          python3 deploy/package_privacy.py --allow-missing
+          CONFIG=$(mktemp -d "$RUNNER_TEMP/reels-registry.XXXXXX")
+          echo "DOCKER_CONFIG=$CONFIG" >> "$GITHUB_ENV"
+          printf '%s' "$REGISTRY_TOKEN" | DOCKER_CONFIG="$CONFIG" docker login ghcr.io -u "$REGISTRY_ACTOR" --password-stdin
+      - name: Check whether this immutable version already has an image
+        id: existing
+        run: python3 tools/release.py registry
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build a new version, never replace an existing one
+        if: steps.existing.outputs.image == ''
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          platforms: linux/amd64
+          tags: ${{ env.IMAGE }}
+          build-args: |
+            BOT_VERSION=${{ needs.eligibility.outputs.version }}
+            BOT_REVISION=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Reuse the exact existing version on retries
+        if: steps.existing.outputs.image != ''
+        env:
+          EXISTING: ${{ steps.existing.outputs.image }}
+        run: |
+          docker pull "$EXISTING"
+          docker tag "$EXISTING" "$IMAGE"
+      - name: Verify image version, revision and release identity
+        run: python3 tools/release.py verify-image --image "$IMAGE"
+      - uses: ./.github/actions/test-image
+        with:
+          image: ${{ env.IMAGE }}
+      - name: Push the tested image and publish the complete release
+        id: release
+        env:
+          EXISTING: ${{ steps.existing.outputs.image }}
+        run: |
+          if [[ -z "$EXISTING" ]]; then
+            docker push "$IMAGE"
+            DIGEST=$(docker image inspect "$IMAGE" --format '{{index .RepoDigests 0}}')
+          else
+            DIGEST=$EXISTING
+          fi
+          [[ "$DIGEST" =~ ^ghcr.io/angrydish/reels-bot@sha256:[0-9a-f]{64}$ ]]
+          python3 deploy/package_privacy.py
+          python3 tools/release.py publish --image "$DIGEST"
+      - name: Remove temporary registry credentials
+        if: always()
+        run: |
+          if [[ -n "${DOCKER_CONFIG:-}" && "$DOCKER_CONFIG" == "$RUNNER_TEMP"/reels-registry.* ]]; then
+            rm -rf "$DOCKER_CONFIG"
+          fi
+
+  deploy:
+    name: Deploy production
+    needs: publish
+    if: >-
+      (github.event_name == 'push' && vars.AUTO_DEPLOY == 'true') ||
+      (github.event_name == 'workflow_dispatch' && inputs.deploy)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: reels-bot-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+      deployments: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Do not deploy a superseded release
+        id: current
+        env:
+          EXPECTED: ${{ github.sha }}
+        run: |
+          HEAD_SHA=$(gh api repos/angrydish/reels-bot/git/ref/heads/main --jq '.object.sha')
+          if [[ "$HEAD_SHA" == "$EXPECTED" ]]; then
+            echo 'deploy=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'A newer main commit exists; this release will not replace it.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Record production deployment
+        if: steps.current.outputs.deploy == 'true'
+        id: deployment
+        env:
+          DEPLOY_IMAGE: ${{ needs.publish.outputs.image }}
+        run: python3 tools/release.py deployment-start --image "$DEPLOY_IMAGE"
+      - name: Deploy the published digest over restricted SSH
+        if: steps.current.outputs.deploy == 'true'
+        id: rollout
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ vars.VPS_PORT || '22' }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          DEPLOY_IMAGE: ${{ needs.publish.outputs.image }}
+          REGISTRY_ACTOR: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: python3 deploy/dispatch.py
+      - name: Record deployment result
+        if: always() && steps.deployment.outputs.id != ''
+        env:
+          DEPLOYMENT_ID: ${{ steps.deployment.outputs.id }}
+          DEPLOY_STATE: ${{ steps.rollout.outcome == 'success' && 'success' || 'failure' }}
+          RELEASE_URL: ${{ needs.publish.outputs.url }}
+        run: |
+          python3 tools/release.py deployment-finish --deployment-id "$DEPLOYMENT_ID" --state "$DEPLOY_STATE"
+          echo "## Production: $DEPLOY_STATE" >> "$GITHUB_STEP_SUMMARY"
+          echo "$RELEASE_URL" >> "$GITHUB_STEP_SUMMARY"

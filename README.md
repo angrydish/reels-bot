@@ -1,5 +1,10 @@
 # Видик-бот
 
+[![CI](https://github.com/angrydish/reels-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/angrydish/reels-bot/actions/workflows/ci.yml)
+[![Release](https://github.com/angrydish/reels-bot/actions/workflows/release.yml/badge.svg)](https://github.com/angrydish/reels-bot/actions/workflows/release.yml)
+
+[Релизы и файлы](https://github.com/angrydish/reels-bot/releases) · [Changelog](CHANGELOG.md) · [Правила разработки](CONTRIBUTING.md)
+
 Кидаешь ссылку на Instagram Reels или YouTube Shorts в группу, бот присылает сам ролик с кнопками 🔥 😂 ❤️ 💩.
 Поддерживает instagram.com, kkinstagram.com и youtube.com/shorts/, ссылки в тексте, подписях и скрытые за текстом.
 Если Instagram не вернул видеопоток, бот пробует отправить фотографию без музыки. Если в данных публикации найдена аудиодорожка, под фото появляется кнопка «🎵 Сделать видео». Настроен для личного использования на VPS с одним ядром и 512 МБ RAM.
@@ -7,9 +12,9 @@
 
 ## CI и автоматический деплой
 
-GitHub Actions проверяет изменения, собирает и публикует приватный Docker-образ. VPS получает готовый образ по digest — сборки на сервере с 512 МБ RAM нет. Деплой проверяет настоящий Telegram polling, копирует `data/` и возвращает предыдущий образ при неудачном запуске.
+Изменения идут через отдельную ветку и PR с обязательными тестами. После squash merge в защищённую `main` GitHub Actions выпускает версию из `VERSION`: тег `vX.Y.Z`, GitHub Release с changelog и файлами, приватный Docker-образ `:vX.Y.Z`, связанный с этим commit и релизом. VPS получает готовый образ по digest — сборки на сервере нет. Деплой проверяет настоящий Telegram polling, копирует `data/` и возвращает предыдущий образ при неудачном запуске.
 
-**Автодеплой выключен до настройки сервера и secrets.** Подготовка VPS, SSH host key, первый ручной запуск, включение автодеплоя и ограничения отката: **[DEPLOYMENT.md](DEPLOYMENT.md)**.
+На текущей VPS автодеплой настроен; для нового сервера по умолчанию выключен до установки secrets и `AUTO_DEPLOY=true`. [Подготовка и обслуживание VPS](DEPLOYMENT.md) · [Ветки, версии, PR и повторный выпуск](CONTRIBUTING.md).
 
 ## Быстрый запуск через Docker
 
@@ -235,7 +240,7 @@ python3 -m venv .venv
 ```bash
 docker build -t reels-bot:low-memory .
 docker run --rm --network none --memory=384m --cpus=1 --pids-limit=64 \
-  -v "$PWD/tests:/app/tests:ro" -v "$PWD/deploy:/app/deploy:ro" reels-bot:low-memory \
+  -v "$PWD/tests:/app/tests:ro" -v "$PWD/deploy:/app/deploy:ro" -v "$PWD/tools:/app/tools:ro" reels-bot:low-memory \
   python -m unittest discover -s tests -v
 ```
 

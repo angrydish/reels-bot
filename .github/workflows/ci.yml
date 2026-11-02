@@ -1,15 +1,12 @@
-name: CI and deploy
+name: CI
 
 on:
   pull_request:
-  push:
     branches: [main]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  push:
+    branches-ignore: [main]
   workflow_dispatch:
-    inputs:
-      deploy:
-        description: Deploy the tested main image to the configured VPS
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -18,14 +15,27 @@ defaults:
   run:
     shell: bash
 
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  policy:
+    name: PR policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check version, changelog and Conventional Commit title
+        run: python3 tools/release.py policy
+
   test:
     name: Tests (1 CPU, 384 MiB)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    concurrency:
-      group: checks-${{ github.ref }}
-      cancel-in-progress: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,117 +57,6 @@ jobs:
           tags: reels-bot:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - name: Check whitespace and production Compose
-        run: |
-          git show --format= --check HEAD
-          # Some Compose versions still require service env_file to exist during validation.
-          cp .env.example .env
-          trap 'rm -f .env' EXIT
-          BOT_IMAGE=reels-bot:ci docker compose --project-directory . --env-file .env.example \
-            -f deploy/compose.prod.yaml config --no-env-resolution --quiet
-      - name: Run all offline tests, including real FFmpeg conversions
-        run: |
-          docker run --rm --network none --memory=384m --cpus=1 --pids-limit=64 \
-            --read-only --cap-drop ALL --security-opt no-new-privileges \
-            --mount type=volume,destination=/tmp \
-            -v "$PWD/tests:/app/tests:ro" -v "$PWD/deploy:/app/deploy:ro" \
-            reels-bot:ci python -m unittest discover -s tests -v
-      - name: Real Docker rollout and automatic rollback (isolated project)
-        run: python3 tests/deploy_smoke.py reels-bot:ci
-
-  publish:
-    name: Publish the exact tested image
-    needs: test
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      packages: write
-    outputs:
-      image: ${{ steps.push.outputs.image }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/test-image
         with:
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          load: true
-          platforms: linux/amd64
-          tags: ghcr.io/angrydish/reels-bot:sha-${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          labels: org.opencontainers.image.revision=${{ github.sha }}
-      - name: Test this exact image before pushing it
-        env:
-          IMAGE: ghcr.io/angrydish/reels-bot:sha-${{ github.sha }}
-        run: |
-          docker run --rm --network none --memory=384m --cpus=1 --pids-limit=64 \
-            --read-only --cap-drop ALL --security-opt no-new-privileges \
-            --mount type=volume,destination=/tmp \
-            -v "$PWD/tests:/app/tests:ro" -v "$PWD/deploy:/app/deploy:ro" \
-            "$IMAGE" python -m unittest discover -s tests -v
-          python3 tests/deploy_smoke.py "$IMAGE"
-      - name: Push private GHCR image and record immutable digest
-        id: push
-        env:
-          IMAGE: ghcr.io/angrydish/reels-bot:sha-${{ github.sha }}
-          REGISTRY_TOKEN: ${{ github.token }}
-          REGISTRY_ACTOR: ${{ github.actor }}
-        run: |
-          python3 deploy/package_privacy.py --allow-missing
-          export DOCKER_CONFIG
-          DOCKER_CONFIG=$(mktemp -d)
-          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
-          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_ACTOR" --password-stdin
-          docker push "$IMAGE"
-          DIGEST=$(docker image inspect "$IMAGE" --format '{{index .RepoDigests 0}}')
-          [[ "$DIGEST" =~ ^ghcr.io/angrydish/reels-bot@sha256:[0-9a-f]{64}$ ]]
-          python3 deploy/package_privacy.py
-          echo "image=$DIGEST" >> "$GITHUB_OUTPUT"
-
-  deploy:
-    name: Deploy production
-    needs: publish
-    if: >-
-      github.ref == 'refs/heads/main' &&
-      ((github.event_name == 'push' && vars.AUTO_DEPLOY == 'true') ||
-       (github.event_name == 'workflow_dispatch' && inputs.deploy))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    concurrency:
-      group: reels-bot-production
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      packages: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Do not deploy a superseded commit
-        id: current
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EXPECTED: ${{ github.sha }}
-        run: |
-          HEAD_SHA=$(gh api repos/angrydish/reels-bot/git/ref/heads/main --jq '.object.sha')
-          if [[ "$HEAD_SHA" == "$EXPECTED" ]]; then
-            echo 'deploy=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'A newer main commit exists; skipping this deployment.'
-          fi
-      - name: Deploy over pinned, non-interactive SSH
-        if: steps.current.outputs.deploy == 'true'
-        env:
-          VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_USER: ${{ secrets.VPS_USER }}
-          VPS_PORT: ${{ vars.VPS_PORT || '22' }}
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
-          DEPLOY_IMAGE: ${{ needs.publish.outputs.image }}
-          REGISTRY_ACTOR: ${{ github.actor }}
-          REGISTRY_TOKEN: ${{ github.token }}
-        run: python3 deploy/dispatch.py
+          image: reels-bot:ci
