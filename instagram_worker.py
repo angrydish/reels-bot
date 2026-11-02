@@ -8,7 +8,9 @@ from itertools import islice
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from downloader import MAX_ALBUM_BYTES, MAX_ALBUM_ITEMS, MAX_AUDIO_BYTES, MAX_BYTES, MAX_PHOTO_BYTES
+from core import normalize_url
+from downloader import (MAX_ALBUM_BYTES, MAX_ALBUM_ITEMS, MAX_AUDIO_BYTES, MAX_BYTES,
+                        MAX_PHOTO_BYTES, failure_reason)
 
 
 class PhotoError(Exception):
@@ -17,6 +19,8 @@ class PhotoError(Exception):
 
 def image_url(url):
     """Only accept image URLs supplied by Instagram's own CDN."""
+    if not isinstance(url, str):
+        return False
     try:
         parts = urlsplit(url)
         return (parts.scheme == 'https' and not parts.username and not parts.password
@@ -33,6 +37,106 @@ def nested(data, *keys):
             return None
         data = data.get(key)
     return data
+
+
+def photo_candidates(info):
+    """Instagram exposes images in both API-v1 and GraphQL shapes."""
+    candidates, seen = [], set()
+
+    def dimension(value):
+        try:
+            number = int(value)
+            return number if 0 < number <= 100000 else 0
+        except (ValueError, TypeError, OverflowError):
+            return 0
+
+    def add(url, width=0, height=0):
+        if len(candidates) < 32 and image_url(url) and url not in seen:
+            seen.add(url)
+            candidates.append({'url': url, 'width': dimension(width), 'height': dimension(height)})
+
+    for key in ('thumbnails', 'display_resources', 'thumbnail_resources'):
+        values = info.get(key)
+        if isinstance(values, list):
+            for value in values[:32]:
+                if isinstance(value, dict):
+                    add(value.get('url') or value.get('src'),
+                        value.get('width') or value.get('config_width'),
+                        value.get('height') or value.get('config_height'))
+    values = nested(info, 'image_versions2', 'candidates')
+    if isinstance(values, list):
+        for value in values[:32]:
+            if isinstance(value, dict):
+                add(value.get('url'), value.get('width'), value.get('height'))
+    for key in ('display_url', 'display_src', 'thumbnail_src', 'thumbnail'):
+        add(info.get(key), nested(info, 'dimensions', 'width'), nested(info, 'dimensions', 'height'))
+    return candidates
+
+
+def normalize_product(product, children=True):
+    """Adapt GraphImage/GraphSidecar results without losing the carousel or video type."""
+    result = dict(product)
+    if not result.get('pk') and str(result.get('id', '')).isdigit():
+        result['pk'] = result['id']
+    is_video = (result.get('is_video') is True or result.get('media_type') == 2
+                or result.get('__typename') in ('GraphVideo', 'XDTGraphVideo'))
+    if is_video and not result.get('video_versions') and image_url(result.get('video_url')):
+        result['video_versions'] = [{'url': result['video_url'],
+            'width': nested(result, 'dimensions', 'width'), 'height': nested(result, 'dimensions', 'height')}]
+    if children:
+        media = result.get('carousel_media')
+        if not media:
+            edges = nested(result, 'edge_sidecar_to_children', 'edges')
+            if isinstance(edges, list):
+                media = [edge.get('node') for edge in edges[:MAX_ALBUM_ITEMS + 1] if isinstance(edge, dict)]
+        if media:
+            if not all(isinstance(item, dict) for item in media[:MAX_ALBUM_ITEMS + 1]):
+                raise PhotoError('ALBUM_UNAVAILABLE')
+            result['carousel_media'] = [normalize_product(item, children=False)
+                                       for item in media[:MAX_ALBUM_ITEMS + 1]]
+        elif result.get('__typename') in ('GraphSidecar', 'XDTGraphSidecar') or result.get('media_type') == 8:
+            raise PhotoError('ALBUM_UNAVAILABLE')
+    return result
+
+
+def public_photo_info(ydl, url):
+    """Last resort: bounded OpenGraph metadata of this exact post, never a login/avatar page."""
+    from html.parser import HTMLParser
+    from yt_dlp.networking import Request
+
+    canonical = normalize_url(url)
+    if not canonical or not canonical.startswith('https://www.instagram.com/'):
+        raise PhotoError('PHOTO_UNAVAILABLE')
+
+    class Metadata(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.values = {}
+
+        def handle_starttag(self, tag, attrs):
+            if tag == 'meta':
+                attrs = dict(attrs)
+                key = attrs.get('property') or attrs.get('name')
+                if key in ('og:url', 'og:image', 'og:image:secure_url', 'og:video', 'og:video:url'):
+                    self.values[key] = attrs.get('content') or ''
+
+    with ydl.urlopen(Request(canonical, headers={'Accept': 'text/html'})) as response:
+        if normalize_url(response.url) != canonical:
+            raise PhotoError('PHOTO_UNAVAILABLE')
+        body, total = [], 0
+        while chunk := response.read(64 * 1024):
+            total += len(chunk)
+            if total > 2_000_000:
+                raise PhotoError('PHOTO_UNAVAILABLE')
+            body.append(chunk)
+    parser = Metadata()
+    parser.feed(b''.join(body).decode('utf-8', errors='replace'))
+    values = parser.values
+    image = values.get('og:image:secure_url') or values.get('og:image')
+    if (normalize_url(values.get('og:url', '')) != canonical or values.get('og:video')
+            or values.get('og:video:url') or not image_url(image)):
+        raise PhotoError('PHOTO_UNAVAILABLE')
+    return {'formats': [], 'thumbnail': image}
 
 
 def extract_music(product):
@@ -70,7 +174,13 @@ def instagram_extractor():
     from yt_dlp.extractor.instagram import InstagramIE
 
     class PhotoMusicInstagramIE(InstagramIE):
+        def _extract_product_media(self, product_media):
+            info = super()._extract_product_media(product_media)
+            info['thumbnails'] = photo_candidates({**product_media, 'thumbnails': info.get('thumbnails') or []})
+            return info
+
         def _extract_product(self, product_info, *args, **kwargs):
+            product_info = normalize_product(product_info[0] if isinstance(product_info, list) else product_info)
             info = super()._extract_product(product_info, *args, **kwargs)
             product = product_info[0] if isinstance(product_info, list) else product_info
             album_music = extract_music(product)
@@ -116,41 +226,53 @@ def save_audio(ydl, music, directory):
 
 def save_photo(ydl, info, directory, stem='photo'):
     from yt_dlp.networking import Request
+    from yt_dlp.networking.exceptions import RequestError
 
-    candidates = [t for t in info.get('thumbnails') or () if image_url(t.get('url'))]
-    if not candidates and image_url(info.get('thumbnail')):
-        candidates = [{'url': info['thumbnail']}]
+    candidates = photo_candidates(info)
     if not candidates:
         raise PhotoError('PHOTO_UNAVAILABLE')
 
-    def area(thumbnail):
-        return (thumbnail.get('width') or 0) * (thumbnail.get('height') or 0)
+    def rank(thumbnail):
+        width, height = thumbnail['width'], thumbnail['height']
+        area = width * height
+        return (0, -area) if 0 < width <= 1280 and 0 < height <= 1280 else (1, area or float('inf'))
 
-    small = [t for t in candidates if 0 < (t.get('width') or 0) <= 1280
-             and 0 < (t.get('height') or 0) <= 1280]
-    candidate = max(small, key=area) if small else min(candidates, key=area)
-    request = Request(candidate['url'], headers={'Referer': 'https://www.instagram.com/'})
-    with ydl.urlopen(request) as response:
-        length = response.headers.get('Content-Length', '')
-        if length.isdigit() and int(length) > MAX_PHOTO_BYTES:
-            raise PhotoError('PHOTO_TOO_LARGE')
-        chunk = response.read(64 * 1024)
-        if chunk.startswith(b'\xff\xd8\xff'):
-            extension = 'jpg'
-        elif chunk.startswith(b'\x89PNG\r\n\x1a\n'):
-            extension = 'png'
-        else:
-            raise PhotoError('PHOTO_UNAVAILABLE')
-        size = 0
-        path = Path(directory) / f'{stem}.{extension}'
-        with path.open('wb') as output:
-            while chunk:
-                size += len(chunk)
-                if size > MAX_PHOTO_BYTES:
+    last = PhotoError('PHOTO_UNAVAILABLE')
+    for candidate in sorted(candidates, key=rank)[:3]:
+        path = None
+        request = Request(candidate['url'], headers={'Referer': 'https://www.instagram.com/',
+            'Accept': 'image/jpeg,image/png;q=0.9,image/webp;q=0.5,image/avif;q=0.3'})
+        try:
+            with ydl.urlopen(request) as response:
+                length = response.headers.get('Content-Length', '')
+                if length.isdigit() and int(length) > MAX_PHOTO_BYTES:
                     raise PhotoError('PHOTO_TOO_LARGE')
-                output.write(chunk)
                 chunk = response.read(64 * 1024)
-    return path
+                if chunk.startswith(b'\xff\xd8\xff'):
+                    extension = 'jpg'
+                elif chunk.startswith(b'\x89PNG\r\n\x1a\n'):
+                    extension = 'png'
+                elif chunk.startswith(b'RIFF') and chunk[8:12] == b'WEBP':
+                    extension = 'webp'
+                elif chunk[4:8] == b'ftyp' and any(brand in chunk[8:32] for brand in (b'avif', b'avis')):
+                    extension = 'avif'
+                else:
+                    raise PhotoError('PHOTO_UNAVAILABLE')
+                size = 0
+                path = Path(directory) / f'{stem}.{extension}'
+                with path.open('wb') as output:
+                    while chunk:
+                        size += len(chunk)
+                        if size > MAX_PHOTO_BYTES:
+                            raise PhotoError('PHOTO_TOO_LARGE')
+                        output.write(chunk)
+                        chunk = response.read(64 * 1024)
+            return path
+        except (PhotoError, RequestError, OSError) as exc:
+            if path:
+                path.unlink(missing_ok=True)
+            last = exc
+    raise last
 
 
 def fetch_album(ydl, info, entries, directory):
@@ -191,8 +313,15 @@ def fetch_album(ydl, info, entries, directory):
 
 
 def fetch(ydl, url, directory, music_video=False):
+    from yt_dlp.utils import DownloadError
+
     # Extract once. Do not scrape the post again just to retrieve a photo.
-    info = ydl.extract_info(url, download=False, process=False)
+    try:
+        info = ydl.extract_info(url, download=False, process=False)
+    except DownloadError as exc:
+        if failure_reason(str(exc)) != 'no_video_formats':
+            raise
+        info = public_photo_info(ydl, url)
     while info and info.get('_type') in ('playlist', 'multi_video'):
         entries = list(islice(info.get('entries') or (), MAX_ALBUM_ITEMS + 1))
         if not music_video and len(entries) > 1:
@@ -209,6 +338,8 @@ def fetch(ydl, url, directory, music_video=False):
             raise PhotoError('MUSIC_UNAVAILABLE')
         ydl.process_ie_result(info, download=True)
     else:
+        if not photo_candidates(info):
+            info = {**info, **public_photo_info(ydl, url)}
         save_photo(ydl, info, directory)
         music = info.get('_photo_music')
         if music_video:

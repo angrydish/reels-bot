@@ -32,7 +32,7 @@ class DownloadError(Exception):
 def failure_reason(detail):
     """Allowlisted diagnostic codes: never log arbitrary stderr or credentials."""
     text = detail.lower()
-    for reason in ('album_too_many', 'album_too_large', 'album_unavailable',
+    for reason in ('photo_conversion_failed', 'album_too_many', 'album_too_large', 'album_unavailable',
                    'music_unavailable', 'music_too_large', 'render_failed'):
         if reason in text:
             return reason
@@ -80,8 +80,9 @@ def failure_message(source, detail):
         'not_found': f'{source} не нашёл публикацию (404).',
         'too_large': 'Ролик больше допустимого размера.',
         'photo_too_large': 'Фотография больше 10 МБ; отправить её без обработки нельзя.',
-        'photo_unavailable': 'Видеопотока нет, а доступную фотографию получить не удалось. Возможно, это фото с музыкой.',
-        'no_video_formats': f'{source} не вернул видеопоток (No video formats found). Возможно, это фото с музыкой; это не обязательно ошибка cookies.',
+        'photo_unavailable': 'Instagram не предоставил доступное изображение. Возможно, доступ ограничен или данные публикации неполные.',
+        'photo_conversion_failed': 'Не удалось подготовить фотографию в формате JPEG для Telegram.',
+        'no_video_formats': f'{source} не вернул видеопоток (No video formats found). Это может быть фотография или ограничение доступа; это не обязательно ошибка cookies.',
         'format': f'{source} не предоставил подходящее видео MP4.',
         'memory': 'Загрузчику не хватило памяти. Попробуй другой ролик.',
         'music_unavailable': 'Instagram не отдал доступную музыку этой фотографии. Фото остаётся в чате.',
@@ -91,7 +92,7 @@ def failure_message(source, detail):
         'album_too_large': 'Альбом больше 48 МБ. Для этой VPS это слишком много.',
         'album_unavailable': 'Не удалось получить все вложения альбома. Исходное сообщение остаётся.',
     }
-    return messages.get(reason, f'Не удалось скачать видео из {source}. Оно может быть недоступно.') + ' Ссылка сохранена.'
+    return messages.get(reason, f'Не удалось получить публикацию из {source}. Она может быть недоступна.') + ' Исходное сообщение не удалено.'
 
 
 def read_tail(path, limit=16000):
@@ -109,7 +110,7 @@ def photo_has_music(path):
         return False
 
 
-def read_album(path):
+def read_album(path, *, allow_unconverted=False):
     """Validate a bounded manifest and local files before sending anything to Telegram."""
     path = Path(path)
     try:
@@ -123,7 +124,8 @@ def read_album(path):
         result = []
         for item in items:
             name, kind = item['file'], item['kind']
-            if not isinstance(name, str) or not re.fullmatch(r'item-\d{2}\.(jpg|png|mp4)', name):
+            extensions = 'jpg|png|mp4|webp|avif' if allow_unconverted else 'jpg|png|mp4'
+            if not isinstance(name, str) or not re.fullmatch(r'item-\d{2}\.(' + extensions + ')', name):
                 raise ValueError
             media = path.parent / name
             expected = 'video' if media.suffix == '.mp4' else 'photo'
@@ -168,7 +170,7 @@ async def run_process(args, diagnostics, timeout, source, stdout=asyncio.subproc
             await process.wait()
             if isinstance(exc, asyncio.CancelledError):
                 raise
-            raise DownloadError(f'{source} отвечает слишком долго. Попробуй позже. Ссылка сохранена.') from None
+            raise DownloadError(f'{source} отвечает слишком долго. Попробуй позже. Исходное сообщение не удалено.') from None
     return process.returncode
 
 
@@ -210,6 +212,15 @@ async def download(url, directory, cookies=None, timeout=150, *, music_video=Fal
     returncode = await run_process(args, diagnostics, timeout, source)
     album = Path(directory) / 'album.json'
     if not youtube and not music_video and returncode == 0 and album.exists():
+        data = read_album(album, allow_unconverted=True)
+        manifest = json.loads(album.read_text())
+        changed = False
+        for index, (media, kind) in enumerate(data['items']):
+            if kind == 'photo' and media.suffix in ('.webp', '.avif'):
+                manifest['items'][index]['file'] = (await normalize_photo(media)).name
+                changed = True
+        if changed:
+            album.write_text(json.dumps(manifest))
         data = read_album(album)
         if data['audio_status'] == 'pending':
             try:
@@ -224,10 +235,10 @@ async def download(url, directory, cookies=None, timeout=150, *, music_video=Fal
         return album
     video = Path(directory) / 'video.mp4'
     if not youtube and returncode == 0 and not video.exists():
-        for name in ('photo.jpg', 'photo.png'):
+        for name in ('photo.jpg', 'photo.png', 'photo.webp', 'photo.avif'):
             photo = Path(directory) / name
             if photo.exists() and 0 < photo.stat().st_size <= MAX_PHOTO_BYTES:
-                return photo
+                return await normalize_photo(photo)
     if returncode != 0 or not video.exists():
         detail = read_tail(diagnostics)
         # Enough to distinguish the common failures, without leaking raw stderr.
@@ -235,8 +246,36 @@ async def download(url, directory, cookies=None, timeout=150, *, music_video=Fal
                     source, failure_reason(detail), returncode)
         raise DownloadError(failure_message(source, detail))
     if not 0 < video.stat().st_size <= MAX_BYTES:
-        raise DownloadError('Ролик пустой или больше 48 МБ. Ссылка сохранена.')
+        raise DownloadError('Ролик пустой или больше 48 МБ. Исходное сообщение не удалено.')
     return video
+
+
+async def normalize_photo(path):
+    """Convert only non-Telegram image formats, after the yt-dlp process has exited."""
+    path = Path(path)
+    if path.suffix in ('.jpg', '.png'):
+        return path
+    output = path.with_suffix('.jpg')
+    try:
+        if path.suffix not in ('.webp', '.avif') or path.is_symlink() or not 0 < path.stat().st_size <= MAX_PHOTO_BYTES:
+            raise ValueError
+        code = await run_process(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+            '-max_alloc', '67108864', '-filter_threads', '1', '-protocol_whitelist', 'file,pipe',
+            '-threads', '1', '-max_pixels', '8000000', '-i', str(path), '-map', '0:v:0',
+            '-frames:v', '1', '-vf', "scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease",
+            '-c:v', 'mjpeg', '-q:v', '3', '-threads', '1', '-fs', str(MAX_PHOTO_BYTES), str(output)],
+            path.with_suffix('.convert.log'), 20, 'FFmpeg')
+        if code or not output.exists() or not 0 < output.stat().st_size <= MAX_PHOTO_BYTES:
+            raise ValueError
+        with output.open('rb') as stream:
+            if not stream.read(3).startswith(b'\xff\xd8\xff'):
+                raise ValueError
+        path.unlink()
+        return output
+    except (OSError, ValueError, DownloadError):
+        output.unlink(missing_ok=True)
+        LOG.warning('Photo conversion failed: reason=photo_conversion_failed')
+        raise DownloadError(failure_message('Instagram', 'PHOTO_CONVERSION_FAILED')) from None
 
 
 async def prepare_album_audio(directory):

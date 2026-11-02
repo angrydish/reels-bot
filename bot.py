@@ -330,7 +330,7 @@ class ReelsBot:
                        reply_markup=keyboard(music=music), message_thread_id=message.message_thread_id,
                        read_timeout=90, write_timeout=90)
         if kind == 'photo':
-            options['caption'] += '\nФото/обложка без музыки. Оригинал — по исходной ссылке.'
+            options['caption'] += '\nФото без музыки. Оригинал — по исходной ссылке.'
             return await bot.send_photo(photo=media, **options)
         if music_video:
             options['caption'] += '\nФото с музыкой • до 30 секунд'
@@ -410,7 +410,7 @@ class ReelsBot:
             except Exception as exc:
                 # Avoid logging tokens, signed media links or cookie contents.
                 LOG.warning('Job failed: %s', str(exc) if isinstance(exc, DownloadError) else type(exc).__name__)
-                text = str(exc) if isinstance(exc, DownloadError) else 'Не удалось отправить видео. Ссылка сохранена; попробуй ещё раз.'
+                text = str(exc) if isinstance(exc, DownloadError) else 'Не удалось отправить медиа. Исходное сообщение не удалено; попробуй ещё раз.'
                 try:
                     await job.message.reply_text(text)
                 except TelegramError:
