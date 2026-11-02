@@ -42,6 +42,9 @@ def main(image):
         (root / 'compose.prod.yaml').write_text(json.dumps(compose))
 
         class Sandbox(Deployer):
+            def cleanup_images(self, selected, previous):
+                return 0  # Never inventory or delete host/production images in a smoke test.
+
             def docker(self, *args, **kwargs):
                 if args[0] in ('login', 'pull'):
                     return ''  # Only prebuilt local images, never contact a registry.
@@ -49,6 +52,8 @@ def main(image):
 
             def compose(self, selected, *args):
                 self.env.update(BOT_IMAGE=selected, SMOKE_FAIL='1' if selected == bad_tag else '0')
+                if args and args[0] == 'up':
+                    self.started_images.append(selected)
                 return self.docker('compose', '--project-directory', str(root), '--project-name', project,
                     '--file', str(root / 'compose.prod.yaml'), *args, timeout=60)
 
@@ -56,6 +61,7 @@ def main(image):
                 return super().wait_ready(selected, require_health=require_health, timeout=60, stable=4)
 
         deployer = Sandbox(root)
+        deployer.started_images = []
         try:
             deployer.deploy(image, 'smoke-test', 'not-a-real-token')
             container = deployer.current_container(image)
@@ -66,6 +72,7 @@ def main(image):
                 pass
             else:
                 raise AssertionError('A crashing image must not be accepted')
+            assert bad_tag in deployer.started_images, 'Failure must exercise the real rollout, not stop in preflight'
             container = deployer.current_container(previous)
             assert deployer.docker('inspect', '--format', '{{.Image}}', container) == previous
             assert (root / 'data' / 'sentinel').read_text() == 'preserve user data'

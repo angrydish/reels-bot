@@ -15,6 +15,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path('/opt/reels-bot')
+IMAGE_REPOSITORY = 'ghcr.io/angrydish/reels-bot'
+IMAGE_SOURCE = 'https://github.com/angrydish/reels-bot'
 IMAGE_RE = re.compile(r'ghcr\.io/angrydish/reels-bot@sha256:[0-9a-f]{64}\Z')
 IMAGE_ID_RE = re.compile(r'sha256:[0-9a-f]{64}\Z')
 MIN_FREE_BYTES = 2 * 1024 ** 3
@@ -176,6 +178,79 @@ class Deployer:
                                          'backup': str(backup), 'time': datetime.now(timezone.utc).isoformat()}))
         temporary.replace(state / 'current.json')
 
+    def retained_previous(self, image, image_id, previous):
+        if previous != image_id:
+            return previous
+        # Retrying the same release must not replace the rollback slot with itself.
+        state = self.root / '.deployment' / 'current.json'
+        if state.is_symlink():
+            raise DeploymentError('Deployment state must not be a symlink')
+        if not state.exists():
+            return previous
+        data = json.loads(state.read_text())
+        if data.get('image') != image:
+            recorded = data.get('image')
+            if not isinstance(recorded, str) or self.docker('image', 'inspect', '--format', '{{.Id}}', recorded) != image_id:
+                raise DeploymentError('Cannot safely identify the previous distinct release')
+        retained = data.get('previous_image')
+        if retained is not None:
+            if not isinstance(retained, str) or not IMAGE_ID_RE.fullmatch(retained):
+                raise DeploymentError('Invalid recorded rollback image')
+            if self.docker('image', 'inspect', '--format', '{{.Id}}', retained) != retained:
+                raise DeploymentError('Recorded rollback image is unavailable')
+        return retained
+
+    def cleanup_images(self, image, previous):
+        # Sandboxes/tests must never inventory or delete production images.
+        if self.root != ROOT:
+            return 0
+        keep = set()
+        for reference in (image, previous):
+            if reference:
+                identifier = self.docker('image', 'inspect', '--format', '{{.Id}}', reference)
+                if not IMAGE_ID_RE.fullmatch(identifier):
+                    raise DeploymentError('Invalid retained image ID; cleanup refused')
+                keep.add(identifier)
+        containers = self.docker('ps', '--all', '--quiet', '--no-trunc').split()
+        if any(not re.fullmatch(r'[0-9a-f]{64}', identifier) for identifier in containers):
+            raise DeploymentError('Unexpected container ID; cleanup refused')
+        if containers:
+            used = self.docker('inspect', '--format', '{{.Image}}', *containers).split()
+            if len(used) != len(containers) or any(not IMAGE_ID_RE.fullmatch(value) for value in used):
+                raise DeploymentError('Cannot identify all container images; cleanup refused')
+            keep.update(used)  # Includes stopped containers and other projects.
+        rows = self.docker('image', 'ls', '--digests', '--no-trunc', '--format', '{{json .}}',
+                           IMAGE_REPOSITORY).splitlines()
+        candidates = {}
+        for line in rows:
+            row = json.loads(line)
+            reference = row.get('Repository', '') + '@' + row.get('Digest', '')
+            identifier = row.get('ID', '')
+            if not IMAGE_RE.fullmatch(reference) or not IMAGE_ID_RE.fullmatch(identifier) or identifier in keep:
+                continue
+            metadata = json.loads(self.docker('image', 'inspect', identifier))[0]
+            labels = metadata.get('Config', {}).get('Labels') or {}
+            references = set((metadata.get('RepoTags') or []) + (metadata.get('RepoDigests') or []))
+            # Docker 29/containerd can repeat a digest reference in RepoTags.
+            # Keep manual tags, cross-repository aliases and ambiguous multi-digest images.
+            if metadata.get('Id') != identifier or labels.get('org.opencontainers.image.source') != IMAGE_SOURCE:
+                continue
+            if references != {reference}:
+                continue
+            candidates[identifier] = reference
+        removed = 0
+        for reference in candidates.values():
+            try:
+                # Exact project reference only. Never --force or any global prune.
+                # Docker refuses deleting an image newly claimed by a container.
+                self.docker('image', 'rm', '--no-prune', reference, timeout=120)
+                removed += 1
+                log('Removed obsolete bot image: ' + reference)
+            except DeploymentError:
+                log('Could not remove obsolete bot image; leaving it for operator review: ' + reference)
+        log(f'Image retention: current and previous releases kept; {removed} obsolete images removed')
+        return removed
+
     def deploy(self, image, actor, token):
         self.preflight()
         with deployment_lock(self.root), self.registry_config():
@@ -189,6 +264,10 @@ class Deployer:
             previous = self.docker('inspect', '--format', '{{.Image}}', container) if container else None
             if previous and not IMAGE_ID_RE.fullmatch(previous):
                 raise DeploymentError('Unexpected previous image ID')
+            image_id = self.docker('image', 'inspect', '--format', '{{.Id}}', image)
+            if not IMAGE_ID_RE.fullmatch(image_id):
+                raise DeploymentError('Unexpected new image ID')
+            retained = self.retained_previous(image, image_id, previous)
             previous_health = self.has_healthcheck(previous) if previous else False
             try:
                 self.compose(image, 'stop', 'bot')
@@ -196,7 +275,7 @@ class Deployer:
                 log('Starting the new bot; waiting for successful Telegram polling')
                 self.compose(image, 'up', '-d', '--no-build', '--pull', 'never', '--force-recreate', 'bot')
                 self.wait_ready(image)
-                self.record(image, previous, backup)
+                self.record(image, retained, backup)
             except (Exception, KeyboardInterrupt):
                 log('Deployment failed; restoring the previous image without reverting user data')
                 try:
@@ -211,6 +290,11 @@ class Deployer:
                     raise DeploymentError('Deployment AND image rollback failed; operator action required') from None
                 raise DeploymentError('Deployment failed; previous image restored or failed first start stopped') from None
             log('Deployment succeeded')
+            try:
+                self.cleanup_images(image, retained)
+            except Exception:
+                # Retention is best effort and must never roll back a healthy release.
+                log('Image cleanup incomplete; deployment succeeded, operator review required')
 
 
 def main():
