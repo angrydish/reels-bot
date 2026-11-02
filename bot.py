@@ -1,24 +1,28 @@
 """Telegram-бот: ссылки Instagram/Shorts -> видео или фото в том же чате."""
 import asyncio
+import json
 import logging
 import os
 from dataclasses import dataclass
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from dotenv import load_dotenv
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, ReplyParameters
+from telegram import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputFile,
+                      InputMediaPhoto, InputMediaVideo, ReplyParameters)
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (AIORateLimiter, Application, CallbackQueryHandler,
                           CommandHandler, MessageHandler, filters)
 
 from core import REACTIONS, Store, extract_urls, only_links
-from downloader import DownloadError, download, photo_has_music, render_music
+from downloader import MAX_ALBUM_ITEMS, DownloadError, download, photo_has_music, read_album, render_music
 
 LOG = logging.getLogger('reels_bot')
 HELP = ('Кидай ссылку на Instagram, kkinstagram.com или YouTube Shorts - пришлю видео сюда.\n'
         'Если в Instagram нет видеопотока, попробую прислать фото без музыки. Исходная ссылка останется.\n'
         'Если найдена музыка, под фото будет кнопка «🎵 Сделать видео» (до 30 секунд).\n'
+        'Карусели пришлю альбомами; доступную музыку — отдельным аудиосообщением.\n'
         'Под роликом реакции: одна на человека. Повторное нажатие снимает голос.\n\n'
         '/autodelete on - удалять сообщения, состоящие только из ссылок\n'
         '/autodelete off - сохранять исходные сообщения (по умолчанию)\n'
@@ -35,6 +39,25 @@ def keyboard(counts=None, music=False):
     if music:
         rows.append([InlineKeyboardButton('🎵 Сделать видео', callback_data='music')])
     return InlineKeyboardMarkup(rows)
+
+
+def album_cache(blob):
+    try:
+        if len(blob) > 65536:
+            return None
+        data = json.loads(blob)
+        items = data['items']
+        if not isinstance(items, list) or not 2 <= len(items) <= MAX_ALBUM_ITEMS:
+            return None
+        for item in items:
+            if item['kind'] not in ('photo', 'video') or not isinstance(item['file_id'], str) or not 0 < len(item['file_id']) <= 4096:
+                return None
+        audio = data.get('audio')
+        if audio is not None and (not isinstance(audio, str) or not 0 < len(audio) <= 4096):
+            return None
+        return {'items': items, 'audio': audio, 'audio_status': 'ready' if audio else 'none'}
+    except (ValueError, TypeError, KeyError):
+        return None
 
 
 @dataclass
@@ -151,9 +174,23 @@ class ReelsBot:
         for url in job.urls:
             previous_kind = self.store.sent_kind(chat, message.message_id, url)
             if previous_kind:
-                has_photo |= previous_kind == 'photo'
+                has_photo |= previous_kind in ('photo', 'album')
                 continue
             cached = self.store.cached_media(chat, url)
+            if cached and cached[1] == 'album':
+                data = album_cache(cached[0])
+                if data:
+                    try:
+                        await self.send_album(bot, message, url, author, cached=data)
+                    except BadRequest as exc:
+                        if not any(term in str(exc).lower() for term in ('file identifier', 'file_id', 'file reference')):
+                            raise
+                    else:
+                        self.store.mark_sent(chat, message.message_id, url, 'album')
+                        has_photo = True
+                        continue
+                self.store.forget_cached_media(chat, url)
+                cached = None
             sent = None
             music = self.store.cached_music(chat, url) if cached and cached[1] == 'photo' else False
             if music is None:
@@ -170,6 +207,11 @@ class ReelsBot:
             if sent is None:
                 with TemporaryDirectory(prefix='reels-') as tmp:
                     media = await download(url, tmp, self.cookies)
+                    if media.name == 'album.json':
+                        await self.send_album(bot, message, url, author, manifest=media)
+                        self.store.mark_sent(chat, message.message_id, url, 'album')
+                        has_photo = True
+                        continue
                     kind = 'photo' if media.suffix in ('.jpg', '.png') else 'video'
                     music = kind == 'photo' and photo_has_music(media)
                     with media.open('rb') as stream:
@@ -196,6 +238,92 @@ class ReelsBot:
                 await message.delete()
             except TelegramError:
                 await message.reply_text('Видео отправлено, но удалить ссылку не получилось. Проверь право бота на удаление сообщений.')
+
+    async def send_album(self, bot, message, url, author, manifest=None, cached=None):
+        chat, source = message.chat_id, message.message_id
+        data = cached or read_album(manifest)
+        items = data['items']
+        files, anchor, offset = [], None, 0
+        while offset < len(items):
+            count = min(10, len(items) - offset)
+            if len(items) - offset - count == 1:
+                count -= 1  # Telegram albums require 2–10 items: 11 becomes 9 + 2.
+            previous = self.store.album_part(chat, source, url, offset)
+            if previous:
+                first, saved = previous
+                if len(saved) != count:
+                    raise DownloadError('Состав или разбиение альбома изменились после частичной отправки. '
+                                        'Пришли ссылку новым сообщением. Исходное сообщение остаётся.')
+            else:
+                with ExitStack() as stack:
+                    media = []
+                    for index in range(offset, offset + count):
+                        if cached:
+                            kind, upload = items[index]['kind'], items[index]['file_id']
+                        else:
+                            path, kind = items[index]
+                            upload = InputFile(stack.enter_context(path.open('rb')),
+                                               filename=path.name, attach=True, read_file_handle=False)
+                        options = {'media': upload}
+                        if index == 0:
+                            options['caption'] = f'Принёс: {author}\nАльбом · {len(items)} вложений'
+                        media.append(InputMediaVideo(supports_streaming=True, **options) if kind == 'video'
+                                     else InputMediaPhoto(**options))
+                    sent = await bot.send_media_group(chat_id=chat, media=media,
+                        message_thread_id=message.message_thread_id, read_timeout=90, write_timeout=90)
+                if len(sent) != count:
+                    raise DownloadError('Telegram не подтвердил все вложения альбома. Исходное сообщение остаётся.')
+                first, saved = sent[0].message_id, []
+                for result, item in zip(sent, items[offset:offset + count]):
+                    kind = item['kind'] if cached else item[1]
+                    sizes, video = getattr(result, 'photo', ()), getattr(result, 'video', None)
+                    file_id = (sizes[-1].file_id if sizes else None) if kind == 'photo' else (video.file_id if video else None)
+                    saved.append({'kind': kind, 'file_id': file_id})
+                self.store.mark_album_part(chat, source, url, offset, first, saved)
+            anchor = first if anchor is None else anchor
+            files.extend(saved)
+            offset += count
+
+        audio_id, audio_status = None, data['audio_status']
+        previous = self.store.album_part(chat, source, url, -1)
+        if previous:
+            audio_status = 'ready' if previous[0] else 'failed'
+            audio_id = previous[1][0]['file_id'] if previous[1] else None
+        elif data['audio']:
+            try:
+                with ExitStack() as stack:
+                    audio = data['audio'] if cached else InputFile(
+                        stack.enter_context(data['audio'].open('rb')), filename='album-audio.m4a', read_file_handle=False)
+                    sent = await bot.send_audio(chat_id=chat, audio=audio, title='Музыка к альбому',
+                        caption=f'Музыка к альбому · фрагмент до 30 секунд\nПринёс: {author}',
+                        message_thread_id=message.message_thread_id,
+                        reply_parameters=ReplyParameters(anchor, allow_sending_without_reply=True),
+                        read_timeout=90, write_timeout=90)
+                audio_id = sent.audio.file_id if getattr(sent, 'audio', None) else None
+                self.store.mark_album_part(chat, source, url, -1, sent.message_id,
+                                           [{'file_id': audio_id}])
+                audio_status = 'ready'
+            except TelegramError as exc:
+                LOG.warning('Album audio send failed: %s', type(exc).__name__)
+                self.store.mark_album_part(chat, source, url, -1, 0)
+                audio_status = 'failed'
+
+        if not self.store.album_part(chat, source, url, -2):
+            notice = ('Музыка — отдельным сообщением.' if audio_status == 'ready' else
+                      'Музыку получить или отправить не удалось.' if audio_status == 'failed' else 'Музыка не найдена.')
+            # sendMediaGroup has no inline keyboard: reactions belong to this one album summary.
+            summary = await bot.send_message(chat_id=chat,
+                text=f'Альбом · {len(items)} вложений\nПринёс: {author}\n{notice}\nИсходная ссылка остаётся.',
+                reply_markup=keyboard(), message_thread_id=message.message_thread_id,
+                reply_parameters=ReplyParameters(anchor, allow_sending_without_reply=True))
+            self.store.register(chat, summary.message_id)
+            self.store.mark_album_part(chat, source, url, -2, summary.message_id)
+        cacheable_audio = audio_status == 'none' or audio_status == 'ready' and bool(audio_id)
+        if cacheable_audio and len(files) == len(items) and all(item['file_id'] for item in files):
+            self.store.cache_media(chat, url, json.dumps({'items': files, 'audio': audio_id}), 'album')
+        elif audio_status == 'failed':
+            # Do not permanently hide a transient audio failure behind a successful album cache.
+            self.store.forget_cached_media(chat, url)
 
     async def send_media(self, bot, message, media, kind, author, music=False, music_video=False):
         options = dict(chat_id=message.chat_id, caption=f'Принёс: {author}',

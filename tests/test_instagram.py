@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -81,15 +82,21 @@ class PhotoTests(unittest.TestCase):
         ydl.process_ie_result.assert_not_called()
         self.assertTrue((self.directory / 'photo.jpg').exists())
 
-    def test_first_carousel_item_can_be_a_photo(self):
+    def test_all_carousel_photos_are_downloaded(self):
         ydl = self.ydl()
         ydl.extract_info = MagicMock(return_value={'_type': 'playlist', 'entries': iter([
-            {'formats': [], 'thumbnail': IMAGE}, {'formats': [{'url': 'video-url'}]}
+            {'formats': [], 'thumbnail': IMAGE}, {'formats': [], 'thumbnail': IMAGE}
         ])})
+        def photo_response(*args, **kwargs):
+            response = io.BytesIO(JPEG)
+            response.headers = {}
+            return response
+        ydl.urlopen = MagicMock(side_effect=photo_response)
         ydl.process_ie_result = MagicMock()
         fetch(ydl, URL, self.directory)
         ydl.process_ie_result.assert_not_called()
-        self.assertTrue((self.directory / 'photo.jpg').exists())
+        data = json.loads((self.directory / 'album.json').read_text())
+        self.assertEqual([i['file'] for i in data['items']], ['item-00.jpg', 'item-01.jpg'])
 
     def test_video_uses_existing_extraction_result(self):
         info = {'formats': [{'url': 'video-url'}], 'thumbnail': IMAGE}
@@ -126,7 +133,7 @@ class PhotoTests(unittest.TestCase):
             self.assertEqual(main(), 0)
         self.assertEqual((self.directory / 'photo.jpg').read_bytes(), JPEG)
 
-    def test_worker_main_with_real_ytdlp_downloads_first_carousel_video(self):
+    def test_worker_main_with_real_ytdlp_downloads_mixed_carousel(self):
         from yt_dlp import YoutubeDL
 
         def fake_download(filename, info, *args, **kwargs):
@@ -137,13 +144,18 @@ class PhotoTests(unittest.TestCase):
                 {'url': 'https://scontent.cdninstagram.com/video.mp4', 'ext': 'mp4'}]},
             {'id': 'second', 'formats': [], 'thumbnail': IMAGE},
         ]}
+        response = io.BytesIO(JPEG)
+        response.headers = {}
         with patch('sys.argv', ['instagram_worker.py', URL, str(self.directory)]), \
              patch('yt_dlp.extractor.instagram.InstagramIE._real_initialize'), \
              patch('yt_dlp.extractor.instagram.InstagramIE._real_extract', return_value=info), \
-             patch.object(YoutubeDL, 'dl', side_effect=fake_download) as downloader:
+             patch.object(YoutubeDL, 'dl', side_effect=fake_download) as downloader, \
+             patch.object(YoutubeDL, 'urlopen', return_value=response):
             self.assertEqual(main(), 0)
         downloader.assert_called_once()
-        self.assertEqual((self.directory / 'video.mp4').read_bytes(), b'test mp4')
+        self.assertEqual((self.directory / 'item-00.mp4').read_bytes(), b'test mp4')
+        self.assertEqual((self.directory / 'item-01.jpg').read_bytes(), JPEG)
+        self.assertTrue((self.directory / 'album.json').exists())
 
 
 class DiagnosticTests(unittest.TestCase):

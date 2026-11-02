@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import signal
 import sys
@@ -15,6 +16,8 @@ MAX_BYTES = 48_000_000
 MAX_PHOTO_BYTES = 10_000_000
 MAX_AUDIO_BYTES = 8_000_000
 MAX_RENDER_BYTES = 16_000_000
+MAX_ALBUM_ITEMS = 20
+MAX_ALBUM_BYTES = 48_000_000
 # Prefer a ready-made MP4; if necessary, merge streams without re-encoding.
 YOUTUBE_FORMAT = ('best[ext=mp4][vcodec^=avc1][height<=1280][width<=1280][filesize<=?48000000]/'
                   'bestvideo[ext=mp4][vcodec^=avc1][height<=1280][width<=1280][filesize<=?40000000]+'
@@ -29,7 +32,8 @@ class DownloadError(Exception):
 def failure_reason(detail):
     """Allowlisted diagnostic codes: never log arbitrary stderr or credentials."""
     text = detail.lower()
-    for reason in ('music_unavailable', 'music_too_large', 'render_failed'):
+    for reason in ('album_too_many', 'album_too_large', 'album_unavailable',
+                   'music_unavailable', 'music_too_large', 'render_failed'):
         if reason in text:
             return reason
     if 'photo_too_large' in text:
@@ -83,6 +87,9 @@ def failure_message(source, detail):
         'music_unavailable': 'Instagram не отдал доступную музыку этой фотографии. Фото остаётся в чате.',
         'music_too_large': 'Аудиодорожка больше 8 МБ. Фото остаётся в чате.',
         'render_failed': 'Не удалось собрать видео в заданных пределах. Фото остаётся в чате.',
+        'album_too_many': 'В карусели больше 20 вложений. Не буду отправлять неполный альбом.',
+        'album_too_large': 'Альбом больше 48 МБ. Для этой VPS это слишком много.',
+        'album_unavailable': 'Не удалось получить все вложения альбома. Исходное сообщение остаётся.',
     }
     return messages.get(reason, f'Не удалось скачать видео из {source}. Оно может быть недоступно.') + ' Ссылка сохранена.'
 
@@ -100,6 +107,42 @@ def photo_has_music(path):
         return metadata.stat().st_size <= 1024 and json.loads(metadata.read_text()).get('available') is True
     except (OSError, ValueError, AttributeError):
         return False
+
+
+def read_album(path):
+    """Validate a bounded manifest and local files before sending anything to Telegram."""
+    path = Path(path)
+    try:
+        if path.stat().st_size > 65536:
+            raise ValueError
+        data = json.loads(path.read_text())
+        items = data['items']
+        if not isinstance(items, list) or not 2 <= len(items) <= MAX_ALBUM_ITEMS:
+            raise ValueError
+        total = 0
+        result = []
+        for item in items:
+            name, kind = item['file'], item['kind']
+            if not isinstance(name, str) or not re.fullmatch(r'item-\d{2}\.(jpg|png|mp4)', name):
+                raise ValueError
+            media = path.parent / name
+            expected = 'video' if media.suffix == '.mp4' else 'photo'
+            limit = MAX_BYTES if expected == 'video' else MAX_PHOTO_BYTES
+            if kind != expected or media.is_symlink() or not 0 < media.stat().st_size <= limit:
+                raise ValueError
+            total += media.stat().st_size
+            result.append((media, kind))
+        if total > MAX_ALBUM_BYTES or len({p for p, _ in result}) != len(result):
+            raise ValueError
+        status = data.get('audio_status', 'none')
+        if status not in ('none', 'pending', 'ready', 'failed'):
+            raise ValueError
+        audio = path.parent / 'album-audio.m4a'
+        if status == 'ready' and (audio.is_symlink() or not 0 < audio.stat().st_size <= MAX_AUDIO_BYTES):
+            raise ValueError
+        return {'items': result, 'audio': audio if status == 'ready' else None, 'audio_status': status}
+    except (OSError, ValueError, TypeError, KeyError):
+        raise DownloadError(failure_message('Instagram', 'ALBUM_UNAVAILABLE')) from None
 
 
 async def run_process(args, diagnostics, timeout, source, stdout=asyncio.subprocess.DEVNULL):
@@ -165,6 +208,20 @@ async def download(url, directory, cookies=None, timeout=150, *, music_video=Fal
         args += ['--', canonical]
     diagnostics = Path(directory) / 'download.log'
     returncode = await run_process(args, diagnostics, timeout, source)
+    album = Path(directory) / 'album.json'
+    if not youtube and not music_video and returncode == 0 and album.exists():
+        data = read_album(album)
+        if data['audio_status'] == 'pending':
+            try:
+                await prepare_album_audio(directory)
+                status = 'ready'
+            except DownloadError:
+                LOG.warning('Album audio unavailable; album will be sent without it')
+                status = 'failed'
+            manifest = json.loads(album.read_text())
+            manifest['audio_status'] = status
+            album.write_text(json.dumps(manifest))
+        return album
     video = Path(directory) / 'video.mp4'
     if not youtube and returncode == 0 and not video.exists():
         for name in ('photo.jpg', 'photo.png'):
@@ -180,6 +237,40 @@ async def download(url, directory, cookies=None, timeout=150, *, music_video=Fal
     if not 0 < video.stat().st_size <= MAX_BYTES:
         raise DownloadError('Ролик пустой или больше 48 МБ. Ссылка сохранена.')
     return video
+
+
+async def prepare_album_audio(directory):
+    """A lightweight audio-only conversion; never generate a video for an album."""
+    directory = Path(directory)
+    try:
+        metadata = directory / 'music.json'
+        audio = directory / 'audio.bin'
+        if not 0 < audio.stat().st_size <= MAX_AUDIO_BYTES or metadata.stat().st_size > 1024:
+            raise ValueError
+        info = json.loads(metadata.read_text())
+        start, duration = float(info['start']), float(info['duration'])
+        if not math.isfinite(start) or not 0 <= start <= 86400 or not math.isfinite(duration) or duration <= 0:
+            raise ValueError
+        output = directory / 'album-audio.m4a'
+        code = await run_process(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+            '-max_alloc', '67108864', '-protocol_whitelist', 'file,pipe', '-ss', str(start),
+            '-threads', '1', '-i', str(audio), '-map', '0:a:0', '-vn', '-t', str(min(duration, 30)),
+            '-c:a', 'aac', '-b:a', '96k', '-threads', '1', '-fs', str(MAX_AUDIO_BYTES), str(output)],
+            directory / 'album-audio.log', 45, 'FFmpeg')
+        if code or not output.exists() or not 0 < output.stat().st_size <= MAX_AUDIO_BYTES:
+            raise ValueError
+        probe = directory / 'album-audio-probe.json'
+        with probe.open('wb') as stdout:
+            code = await run_process(['ffprobe', '-v', 'error', '-show_entries',
+                'stream=codec_type:format=duration', '-of', 'json', str(output)],
+                directory / 'album-audio-probe.log', 10, 'FFprobe', stdout=stdout)
+        data = json.loads(read_tail(probe, 4096))
+        if code or not 0 < float(data['format']['duration']) <= 30.2 or not any(
+                s['codec_type'] == 'audio' for s in data['streams']):
+            raise ValueError
+        return output
+    except (OSError, ValueError, TypeError, KeyError):
+        raise DownloadError(failure_message('Instagram', 'MUSIC_UNAVAILABLE')) from None
 
 
 async def render_music(url, directory, cookies=None):

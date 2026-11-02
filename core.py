@@ -1,4 +1,5 @@
 """Разбор ссылок и постоянное состояние бота."""
+import json
 import re
 import sqlite3
 import time
@@ -13,6 +14,7 @@ URL_PATTERN = re.compile(r'https?://[^\s<>]+', re.IGNORECASE)
 PATH_PATTERN = re.compile(r'/(?P<kind>reel|reels|p)/(?P<code>[A-Za-z0-9_-]{1,64})/?$')
 REACTIONS = ('🔥', '😂', '❤️', '💩')
 CACHE_LIMIT = 256
+CACHE_VERSION = 2  # Earlier Instagram caches may contain only the first carousel item.
 
 
 def normalize_url(raw):
@@ -64,9 +66,13 @@ class Store:
                 kind TEXT NOT NULL DEFAULT 'video', PRIMARY KEY(chat,source,url));
             CREATE TABLE IF NOT EXISTS media_cache(chat INTEGER, url TEXT, file_id TEXT NOT NULL,
                 kind TEXT NOT NULL, used_at INTEGER NOT NULL, music INTEGER,
+                version INTEGER NOT NULL DEFAULT 2,
                 PRIMARY KEY(chat,url));
             CREATE TABLE IF NOT EXISTS music_actions(chat INTEGER, message INTEGER, url TEXT NOT NULL,
                 author TEXT NOT NULL, result INTEGER, PRIMARY KEY(chat,message));
+            CREATE TABLE IF NOT EXISTS album_parts(chat INTEGER, source INTEGER, url TEXT,
+                part INTEGER, message INTEGER NOT NULL, files TEXT NOT NULL,
+                PRIMARY KEY(chat,source,url,part));
         ''')
         # Migrate existing databases without touching votes, settings or sent URLs.
         if 'kind' not in {row[1] for row in self.db.execute('PRAGMA table_info(sent)')}:
@@ -75,6 +81,9 @@ class Store:
         if 'music' not in {row[1] for row in self.db.execute('PRAGMA table_info(media_cache)')}:
             with self.db:
                 self.db.execute('ALTER TABLE media_cache ADD COLUMN music INTEGER')
+        if 'version' not in {row[1] for row in self.db.execute('PRAGMA table_info(media_cache)')}:
+            with self.db:
+                self.db.execute('ALTER TABLE media_cache ADD COLUMN version INTEGER NOT NULL DEFAULT 0')
 
     def auto_delete(self, chat):
         row = self.db.execute('SELECT auto_delete FROM settings WHERE chat=?', (chat,)).fetchone()
@@ -123,8 +132,8 @@ class Store:
 
     def cached_media(self, chat, url):
         # Do not reuse authenticated/private content across different chats.
-        row = self.db.execute('SELECT file_id,kind FROM media_cache WHERE chat=? AND url=?',
-                              (chat, url)).fetchone()
+        row = self.db.execute('SELECT file_id,kind FROM media_cache WHERE chat=? AND url=? AND version=?',
+                               (chat, url, CACHE_VERSION)).fetchone()
         if row:
             with self.db:
                 self.db.execute('UPDATE media_cache SET used_at=? WHERE chat=? AND url=?',
@@ -133,8 +142,9 @@ class Store:
 
     def cache_media(self, chat, url, file_id, kind, music=False):
         with self.db:
-            self.db.execute('INSERT OR REPLACE INTO media_cache VALUES (?,?,?,?,?,?)',
-                            (chat, url, file_id, kind, time.time_ns(), int(music)))
+            self.db.execute('INSERT OR REPLACE INTO media_cache(chat,url,file_id,kind,used_at,music,version) '
+                            'VALUES (?,?,?,?,?,?,?)',
+                            (chat, url, file_id, kind, time.time_ns(), int(music), CACHE_VERSION))
             self.db.execute('''DELETE FROM media_cache WHERE rowid IN (
                 SELECT rowid FROM media_cache ORDER BY used_at DESC,rowid DESC LIMIT -1 OFFSET ?
             )''', (CACHE_LIMIT,))
@@ -162,6 +172,16 @@ class Store:
             self.db.execute('UPDATE music_actions SET result=? WHERE chat=? AND message=?',
                             (result, chat, message))
             self.db.execute('INSERT OR IGNORE INTO videos VALUES (?,?)', (chat, result))
+
+    def album_part(self, chat, source, url, part):
+        row = self.db.execute('SELECT message,files FROM album_parts WHERE chat=? AND source=? AND url=? AND part=?',
+                              (chat, source, url, part)).fetchone()
+        return (row[0], json.loads(row[1])) if row else None
+
+    def mark_album_part(self, chat, source, url, part, message, files=()):
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO album_parts VALUES (?,?,?,?,?,?)',
+                            (chat, source, url, part, message, json.dumps(files)))
 
     def close(self):
         self.db.close()

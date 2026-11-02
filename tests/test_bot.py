@@ -107,7 +107,8 @@ class StoreTests(unittest.TestCase):
                             'kind TEXT NOT NULL, used_at INTEGER NOT NULL, PRIMARY KEY(chat,url))')
                 old.execute('INSERT INTO media_cache VALUES (1,?,?,?,0)', (URL, 'photo-id', 'photo'))
             store = Store(path)
-            self.assertEqual(store.cached_media(1, URL), ('photo-id', 'photo'))
+            self.assertIsNone(store.cached_media(1, URL))  # Old cache may hide the rest of a carousel.
+            self.assertEqual(store.db.execute('SELECT file_id FROM media_cache').fetchone(), ('photo-id',))
             self.assertIsNone(store.cached_music(1, URL))
             store.cache_media(1, URL, 'photo-id', 'photo', music=True)
             store.register_music(1, 100, URL, 'Автор')
@@ -404,7 +405,8 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.music_action(-100, 100))
 
     async def test_legacy_photo_cache_is_refreshed_to_check_audio_once(self):
-        self.store.db.execute('INSERT INTO media_cache VALUES (?,?,?,?,?,NULL)', (-100, URL, 'old', 'photo', 0))
+        self.store.db.execute('INSERT INTO media_cache(chat,url,file_id,kind,used_at,music) VALUES (?,?,?,?,?,NULL)',
+                              (-100, URL, 'old', 'photo', 0))
         self.store.db.commit()
         with patch('bot.download', AsyncMock(side_effect=self.fake_download)) as downloader:
             await self.service.process(Job(self.message, [URL], False), self.bot)

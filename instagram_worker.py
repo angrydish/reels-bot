@@ -4,10 +4,11 @@ import json
 import math
 import os
 import sys
+from itertools import islice
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from downloader import MAX_AUDIO_BYTES, MAX_BYTES, MAX_PHOTO_BYTES
+from downloader import MAX_ALBUM_BYTES, MAX_ALBUM_ITEMS, MAX_AUDIO_BYTES, MAX_BYTES, MAX_PHOTO_BYTES
 
 
 class PhotoError(Exception):
@@ -72,6 +73,9 @@ def instagram_extractor():
         def _extract_product(self, product_info, *args, **kwargs):
             info = super()._extract_product(product_info, *args, **kwargs)
             product = product_info[0] if isinstance(product_info, list) else product_info
+            album_music = extract_music(product)
+            if album_music:
+                info['_album_music'] = album_music
             target = info
             if info.get('_type') == 'playlist':
                 target = next(iter(info.get('entries') or ()), {})
@@ -110,7 +114,7 @@ def save_audio(ydl, music, directory):
         {'start': music['start'], 'duration': music['duration']}))
 
 
-def save_photo(ydl, info, directory):
+def save_photo(ydl, info, directory, stem='photo'):
     from yt_dlp.networking import Request
 
     candidates = [t for t in info.get('thumbnails') or () if image_url(t.get('url'))]
@@ -138,20 +142,62 @@ def save_photo(ydl, info, directory):
         else:
             raise PhotoError('PHOTO_UNAVAILABLE')
         size = 0
-        with (Path(directory) / f'photo.{extension}').open('wb') as output:
+        path = Path(directory) / f'{stem}.{extension}'
+        with path.open('wb') as output:
             while chunk:
                 size += len(chunk)
                 if size > MAX_PHOTO_BYTES:
                     raise PhotoError('PHOTO_TOO_LARGE')
                 output.write(chunk)
                 chunk = response.read(64 * 1024)
+    return path
+
+
+def fetch_album(ydl, info, entries, directory):
+    if len(entries) > MAX_ALBUM_ITEMS:
+        raise PhotoError('ALBUM_TOO_MANY')
+    context = {key: info[key] for key in ('extractor', 'extractor_key', 'webpage_url', 'original_url')
+               if key in info}
+    items, total = [], 0
+    music = info.get('_album_music') or entries[0].get('_photo_music')
+    for index, entry in enumerate(entries):
+        entry = {**context, **entry}
+        stem = f'item-{index:02d}'
+        if entry.get('formats') or entry.get('url'):
+            ydl.process_ie_result(entry, download=True)
+            path = Path(directory) / 'video.mp4'
+            if not path.exists() or not 0 < path.stat().st_size <= MAX_BYTES:
+                raise PhotoError('ALBUM_UNAVAILABLE')
+            path = path.replace(Path(directory) / f'{stem}.mp4')
+            kind = 'video'
+        else:
+            path = save_photo(ydl, entry, directory, stem)
+            kind = 'photo'
+        total += path.stat().st_size
+        if total > MAX_ALBUM_BYTES:
+            raise PhotoError('ALBUM_TOO_LARGE')
+        items.append({'file': path.name, 'kind': kind})
+    status = 'none'
+    if music:
+        try:
+            save_audio(ydl, music, directory)
+            status = 'pending'
+        except Exception:
+            # Optional music must not turn an otherwise available album into a failure.
+            # Do not print exception details: they can contain signed media URLs.
+            status = 'failed'
+            (Path(directory) / 'audio.bin').unlink(missing_ok=True)
+    (Path(directory) / 'album.json').write_text(json.dumps({'items': items, 'audio_status': status}))
 
 
 def fetch(ydl, url, directory, music_video=False):
     # Extract once. Do not scrape the post again just to retrieve a photo.
     info = ydl.extract_info(url, download=False, process=False)
     while info and info.get('_type') in ('playlist', 'multi_video'):
-        first = next(iter(info.get('entries') or ()), None)
+        entries = list(islice(info.get('entries') or (), MAX_ALBUM_ITEMS + 1))
+        if not music_video and len(entries) > 1:
+            return fetch_album(ydl, info, entries, directory)
+        first = next(iter(entries), None)
         # Normally YoutubeDL supplies this context when processing a playlist.
         context = {key: info[key] for key in ('extractor', 'extractor_key', 'webpage_url', 'original_url')
                    if key in info}
