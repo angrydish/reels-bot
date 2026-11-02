@@ -1,4 +1,4 @@
-"""Telegram-бот: ссылки Instagram/Shorts -> видео или фото в том же чате."""
+"""Telegram-бот: ссылки Instagram/Shorts/TikTok -> медиа в том же чате."""
 import asyncio
 import json
 import logging
@@ -21,7 +21,8 @@ from downloader import MAX_ALBUM_ITEMS, DownloadError, download, photo_has_music
 from healthcheck import HealthMarker
 
 LOG = logging.getLogger('reels_bot')
-HELP = ('Кидай ссылку на Instagram, kkinstagram.com или YouTube Shorts - пришлю видео сюда.\n'
+HELP = ('Кидай ссылку на Instagram, kkinstagram.com, YouTube Shorts или TikTok — пришлю видео сюда.\n'
+        'TikTok: прямые ссылки и короткие vt.tiktok.com / vm.tiktok.com.\n'
         'Если в Instagram нет видеопотока, попробую прислать фото без музыки. Исходная ссылка останется.\n'
         'Если найдена музыка, под фото будет кнопка «🎵 Сделать видео» (до 30 секунд).\n'
         'Карусели пришлю альбомами; доступную музыку — отдельным аудиосообщением.\n'

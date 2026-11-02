@@ -22,6 +22,8 @@ MAX_ALBUM_BYTES = 48_000_000
 YOUTUBE_FORMAT = ('best[ext=mp4][vcodec^=avc1][height<=1280][width<=1280][filesize<=?48000000]/'
                   'bestvideo[ext=mp4][vcodec^=avc1][height<=1280][width<=1280][filesize<=?40000000]+'
                   'bestaudio[ext=m4a][filesize<=?8000000]')
+TIKTOK_FORMAT = ('best[ext=mp4][vcodec~="^(avc1|h264)"][acodec~="^(aac|mp4a)"]'
+                 '[height<=1280][width<=1280][filesize<=?48000000]')
 LOG = logging.getLogger('reels_bot.download')
 
 
@@ -33,7 +35,8 @@ def failure_reason(detail):
     """Allowlisted diagnostic codes: never log arbitrary stderr or credentials."""
     text = detail.lower()
     for reason in ('photo_conversion_failed', 'album_too_many', 'album_too_large', 'album_unavailable',
-                   'music_unavailable', 'music_too_large', 'render_failed'):
+                   'music_unavailable', 'music_too_large', 'render_failed',
+                   'short_link_unavailable', 'unsafe_redirect'):
         if reason in text:
             return reason
     if 'photo_too_large' in text:
@@ -91,6 +94,8 @@ def failure_message(source, detail):
         'album_too_many': 'В карусели больше 20 вложений. Не буду отправлять неполный альбом.',
         'album_too_large': 'Альбом больше 48 МБ. Для этой VPS это слишком много.',
         'album_unavailable': 'Не удалось получить все вложения альбома. Исходное сообщение остаётся.',
+        'short_link_unavailable': 'Не удалось раскрыть короткую ссылку TikTok. Попробуй прямую ссылку на видео.',
+        'unsafe_redirect': 'Короткая ссылка TikTok перенаправляет за пределы разрешённых адресов. Не буду её открывать.',
     }
     return messages.get(reason, f'Не удалось получить публикацию из {source}. Она может быть недоступна.') + ' Исходное сообщение не удалено.'
 
@@ -179,9 +184,10 @@ async def download(url, directory, cookies=None, timeout=150, *, music_video=Fal
     if not canonical:
         raise DownloadError('Неподдерживаемая ссылка.')
     youtube = canonical.startswith('https://www.youtube.com/')
-    if youtube and music_video:
+    instagram = canonical.startswith('https://www.instagram.com/')
+    if not instagram and music_video:
         raise DownloadError(failure_message('Instagram', 'MUSIC_UNAVAILABLE'))
-    source = 'YouTube' if youtube else 'Instagram'
+    source = 'YouTube' if youtube else 'Instagram' if instagram else 'TikTok'
     args = [sys.executable, '-m', 'yt_dlp', '--ignore-config', '--no-cache-dir',
              '--no-playlist', '--playlist-items', '1', '--no-progress', '--quiet',
              '--socket-timeout', '20', '--retries', '1', '--extractor-retries', '1',
@@ -195,13 +201,15 @@ async def download(url, directory, cookies=None, timeout=150, *, music_video=Fal
     if youtube:
         args += ['--js-runtimes', 'node', '--merge-output-format', 'mp4',
                  '--postprocessor-args', 'ffmpeg:-threads 1']
-    else:
+    elif instagram:
         # yt-dlp stays out of the long-lived Telegram process, including for photos.
         args = [sys.executable, str(Path(__file__).with_name('instagram_worker.py')),
                  canonical, str(directory)]
         if music_video:
             args += ['--music-video']
-    if cookies and not youtube:
+    else:
+        args = [sys.executable, str(Path(__file__).with_name('tiktok_worker.py')), canonical, str(directory)]
+    if cookies and instagram:
         cookie_copy = Path(directory) / 'cookies.txt'
         shutil.copyfile(cookies, cookie_copy)
         cookie_copy.chmod(0o600)
@@ -211,7 +219,7 @@ async def download(url, directory, cookies=None, timeout=150, *, music_video=Fal
     diagnostics = Path(directory) / 'download.log'
     returncode = await run_process(args, diagnostics, timeout, source)
     album = Path(directory) / 'album.json'
-    if not youtube and not music_video and returncode == 0 and album.exists():
+    if instagram and not music_video and returncode == 0 and album.exists():
         data = read_album(album, allow_unconverted=True)
         manifest = json.loads(album.read_text())
         changed = False
@@ -234,7 +242,7 @@ async def download(url, directory, cookies=None, timeout=150, *, music_video=Fal
             album.write_text(json.dumps(manifest))
         return album
     video = Path(directory) / 'video.mp4'
-    if not youtube and returncode == 0 and not video.exists():
+    if instagram and returncode == 0 and not video.exists():
         for name in ('photo.jpg', 'photo.png', 'photo.webp', 'photo.avif'):
             photo = Path(directory) / name
             if photo.exists() and 0 < photo.stat().st_size <= MAX_PHOTO_BYTES:
