@@ -45,6 +45,31 @@ class LinkTests(unittest.TestCase):
 
 
 class StoreTests(unittest.TestCase):
+    def test_crop_fix_refreshes_photos_albums_and_music_but_preserves_video_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'state.db'
+            store = Store(path)
+            cases = [(URL, 'photo'), (URL + 'album', 'album'), (URL + '#music-video', 'video')]
+            for url, kind in [*cases, (URL + 'video', 'video')]:
+                store.cache_media(1, url, 'old-id', kind)
+            with store.db:
+                store.db.execute('UPDATE media_cache SET version=2')
+            store.mark_sent(1, 10, URL, 'photo')
+            store.register_music(1, 20, URL, 'Автор')
+            store.finish_music(1, 20, 30)
+            store.close()
+            store = Store(path)
+            try:
+                for url, kind in cases:
+                    self.assertIsNone(store.cached_media(1, url))
+                    store.cache_media(1, url, 'fixed-id', kind)
+                    self.assertEqual(store.cached_media(1, url), ('fixed-id', kind))
+                self.assertEqual(store.cached_media(1, URL + 'video'), ('old-id', 'video'))
+                self.assertEqual(store.sent_kind(1, 10, URL), 'photo')
+                self.assertEqual(store.music_action(1, 20), (URL, 'Автор', 30))
+            finally:
+                store.close()
+
     def test_persistence_and_votes(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'state.db'

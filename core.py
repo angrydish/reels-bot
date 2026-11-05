@@ -23,6 +23,12 @@ CACHE_LIMIT = 256
 CACHE_VERSION = 2  # Earlier Instagram caches may contain only the first carousel item.
 
 
+def media_cache_version(url, kind):
+    # Refresh potentially cropped photos/derived videos without flushing normal
+    # video caches or modifying historical sent/music-action records.
+    return 3 if kind in ('photo', 'album') or url.endswith('#music-video') else CACHE_VERSION
+
+
 def normalize_url(raw):
     try:
         parts = urlsplit(raw.rstrip('.,!?;:)]}'))
@@ -151,19 +157,21 @@ class Store:
 
     def cached_media(self, chat, url):
         # Do not reuse authenticated/private content across different chats.
-        row = self.db.execute('SELECT file_id,kind FROM media_cache WHERE chat=? AND url=? AND version=?',
-                               (chat, url, CACHE_VERSION)).fetchone()
+        row = self.db.execute('SELECT file_id,kind,version FROM media_cache WHERE chat=? AND url=?',
+                               (chat, url)).fetchone()
+        if row and row[2] != media_cache_version(url, row[1]):
+            return None
         if row:
             with self.db:
                 self.db.execute('UPDATE media_cache SET used_at=? WHERE chat=? AND url=?',
                                 (time.time_ns(), chat, url))
-        return row
+        return row[:2] if row else None
 
     def cache_media(self, chat, url, file_id, kind, music=False):
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO media_cache(chat,url,file_id,kind,used_at,music,version) '
                             'VALUES (?,?,?,?,?,?,?)',
-                            (chat, url, file_id, kind, time.time_ns(), int(music), CACHE_VERSION))
+                            (chat, url, file_id, kind, time.time_ns(), int(music), media_cache_version(url, kind)))
             self.db.execute('''DELETE FROM media_cache WHERE rowid IN (
                 SELECT rowid FROM media_cache ORDER BY used_at DESC,rowid DESC LIMIT -1 OFFSET ?
             )''', (CACHE_LIMIT,))

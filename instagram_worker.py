@@ -74,6 +74,27 @@ def photo_candidates(info):
     return candidates
 
 
+def photo_dimensions(info, candidates):
+    """Keep original geometry: Instagram also supplies cropped square previews."""
+    for dimensions in (info.get('_photo_dimensions'),
+                       {'width': info.get('original_width'), 'height': info.get('original_height')},
+                       info.get('dimensions')):
+        if isinstance(dimensions, dict):
+            try:
+                width, height = int(dimensions['width']), int(dimensions['height'])
+                if 0 < width <= 100000 and 0 < height <= 100000:
+                    return {'width': width, 'height': height}
+            except (KeyError, TypeError, ValueError, OverflowError):
+                pass
+    # Prefer explicit display/original resources over generic thumbnails when
+    # geometry is missing. No CDN URL rewriting or guessed crop parameters.
+    originals = photo_candidates({key: info[key] for key in (
+        'image_versions2', 'display_resources', 'display_url', 'display_src') if key in info})
+    known = [item for item in originals or candidates if item['width'] and item['height']]
+    largest = max(known, key=lambda item: item['width'] * item['height'], default=None)
+    return {key: largest[key] for key in ('width', 'height')} if largest else None
+
+
 def normalize_product(product, children=True):
     """Adapt GraphImage/GraphSidecar results without losing the carousel or video type."""
     result = dict(product)
@@ -178,6 +199,7 @@ def instagram_extractor():
         def _extract_product_media(self, product_media):
             info = super()._extract_product_media(product_media)
             info['thumbnails'] = photo_candidates({**product_media, 'thumbnails': info.get('thumbnails') or []})
+            info['_photo_dimensions'] = photo_dimensions(product_media, info['thumbnails'])
             return info
 
         def _extract_product(self, product_info, *args, **kwargs):
@@ -232,6 +254,13 @@ def save_photo(ydl, info, directory, stem='photo'):
     candidates = photo_candidates(info)
     if not candidates:
         raise PhotoError('PHOTO_UNAVAILABLE')
+    dimensions = photo_dimensions(info, candidates)
+    if dimensions:
+        ratio = dimensions['width'] / dimensions['height']
+        # One percent tolerates rounding in resized CDN variants, not a square
+        # crop of a landscape/portrait original. Never silently fall back to it.
+        candidates = [item for item in candidates if not item['width'] or not item['height']
+                      or abs(item['width'] / item['height'] / ratio - 1) <= 0.01]
 
     def rank(thumbnail):
         width, height = thumbnail['width'], thumbnail['height']
