@@ -12,6 +12,7 @@ YOUTUBE_HOSTS = {'youtube.com', 'www.youtube.com', 'm.youtube.com'}
 TIKTOK_HOSTS = {'tiktok.com', 'www.tiktok.com', 'm.tiktok.com'}
 TIKTOK_SHORT_HOSTS = {'vt.tiktok.com', 'vm.tiktok.com'}
 TIKTOK_VIDEO_PATTERN = re.compile(r'/@([A-Za-z0-9_.-]{1,32})/video/([0-9]{15,22})/?$')
+TIKTOK_PHOTO_PATTERN = re.compile(r'/@([A-Za-z0-9_.-]{1,32})/photo/([0-9]{15,22})/?$')
 TIKTOK_SHARE_PATTERN = re.compile(r'/(?:share/video|embed)/([0-9]{15,22})/?$')
 TIKTOK_CODE_PATTERN = re.compile(r'/([A-Za-z0-9_-]{4,64})/?$')
 TIKTOK_T_PATTERN = re.compile(r'/t/([A-Za-z0-9_-]{4,64})/?$')
@@ -41,6 +42,9 @@ def normalize_url(raw):
             match = TIKTOK_VIDEO_PATTERN.fullmatch(parts.path)
             if match:
                 return f'https://www.tiktok.com/@{match[1]}/video/{match[2]}/'
+            match = TIKTOK_PHOTO_PATTERN.fullmatch(parts.path)
+            if match:
+                return f'https://www.tiktok.com/@{match[1]}/photo/{match[2]}/'
             match = TIKTOK_SHARE_PATTERN.fullmatch(parts.path)
             if match:
                 return f'https://www.tiktok.com/share/video/{match[1]}/'

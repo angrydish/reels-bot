@@ -22,7 +22,7 @@ from healthcheck import HealthMarker
 
 LOG = logging.getLogger('reels_bot')
 HELP = ('Кидай ссылку на Instagram, kkinstagram.com, YouTube Shorts или TikTok — пришлю видео сюда.\n'
-        'TikTok: прямые ссылки и короткие vt.tiktok.com / vm.tiktok.com.\n'
+        'TikTok: видео и фотоальбомы с отдельной музыкой, прямые и короткие ссылки vt.tiktok.com / vm.tiktok.com.\n'
         'Если в Instagram нет видеопотока, попробую прислать фото без музыки. Исходная ссылка останется.\n'
         'Если найдена музыка, под фото будет кнопка «🎵 Сделать видео» (до 30 секунд).\n'
         'Карусели пришлю альбомами; доступную музыку — отдельным аудиосообщением.\n'

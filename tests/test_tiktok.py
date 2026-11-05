@@ -43,7 +43,7 @@ class TikTokLinkTests(unittest.TestCase):
                       'https://user:secret@vt.tiktok.com/ZSp1brdRy/',
                       'https://vt.tiktok.com:443/ZSp1brdRy/', 'file:///ZSp1brdRy/',
                       'https://www.tiktok.com/@user', 'https://www.tiktok.com/@user/live',
-                      'https://www.tiktok.com/@user/photo/' + VIDEO_ID,
+                      'https://www.tiktok.com/@user/photo/123',
                       'https://www.tiktok.com/music/' + VIDEO_ID,
                       'https://vt.tiktok.com/ZSp1brdRy/extra', 'https://vt.tiktok.com/' + 'a' * 65,
                       'https://www.tiktok.com/@user/video/123'):
@@ -124,11 +124,10 @@ class RedirectTests(unittest.TestCase):
             resolve_url(SHORT, client)
         self.assertEqual(client.head.call_count, MAX_REDIRECTS)
 
-    def test_missing_redirect_html_login_and_photo_are_not_downloaded_as_video(self):
+    def test_missing_redirect_html_and_login_are_not_downloaded_as_video(self):
         for response, diagnostic in ((Response('', 200), 'SHORT_LINK_UNAVAILABLE'),
                                      (Response('', 301), 'SHORT_LINK_UNAVAILABLE'),
-                                     (Response('https://www.tiktok.com/login'), 'login required'),
-                                     (Response(f'https://www.tiktok.com/@user/photo/{VIDEO_ID}'), 'No video formats')):
+                                     (Response('https://www.tiktok.com/login'), 'login required')):
             with self.assertRaisesRegex(TikTokError, diagnostic):
                 resolve_url(SHORT, self.client(response))
 
