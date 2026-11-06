@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from downloader import DownloadError, download, photo_has_music, render_files, render_music
-from instagram_worker import PhotoError, extract_music, fetch, instagram_extractor, save_audio
+from instagram_worker import PhotoError, extract_music, fetch, instagram_extractor, save_audio, save_photo
 
 URL = 'https://www.instagram.com/p/DfIAJ0tCJcF/'
 IMAGE = 'https://scontent.cdninstagram.com/photo.jpg'
@@ -190,16 +190,57 @@ class MusicDownloadTests(unittest.IsolatedAsyncioTestCase):
                     await render_files(photo, audio, metadata)
 
 
-def png(width=16, height=24):
+def png(width=16, height=24, edges=False):
     def chunk(kind, payload):
         return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', zlib.crc32(kind + payload))
+    row = (b'\0\0\xff' * (width // 10) + b'\xff\0\0' * (width - 2 * (width // 10))
+           + b'\0\xff\0' * (width // 10)) if edges else b'\xff\0\0' * width
     return (b'\x89PNG\r\n\x1a\n'
             + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
-            + chunk(b'IDAT', zlib.compress((b'\0' + b'\xff\0\0' * width) * height)) + chunk(b'IEND', b''))
+            + chunk(b'IDAT', zlib.compress((b'\0' + row) * height)) + chunk(b'IEND', b''))
 
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'FFmpeg/FFprobe required; run in Docker')
 class RealRenderTests(unittest.IsolatedAsyncioTestCase):
+    async def test_full_photo_edges_survive_selection_and_real_mp4_render(self):
+        for width, height in ((1080, 782), (782, 1080), (640, 640)):
+            with self.subTest(size=(width, height)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                full = IMAGE + '?full=1'
+                preview_size = 1042 if width != height else 320
+                data = {'pk': '123456789', 'original_width': width, 'original_height': height,
+                        'image_versions2': {'candidates': [
+                            {'url': IMAGE, 'width': preview_size, 'height': preview_size},
+                            {'url': full, 'width': width, 'height': height}]}}
+                from yt_dlp import YoutubeDL
+                with YoutubeDL({'quiet': True}, auto_init=False) as real:
+                    extractor = instagram_extractor()
+                    extractor.set_downloader(real)
+                    info = extractor._extract_product(data)
+                ydl = SimpleNamespace(urlopen=MagicMock(side_effect=lambda req: response(
+                    png(width, height, edges=True) if req.url == full else png(1042, 1042))))
+                photo = save_photo(ydl, info, root)
+                audio, metadata = root / 'audio.wav', root / 'music.json'
+                with wave.open(str(audio), 'wb') as wav:
+                    wav.setnchannels(1)
+                    wav.setsampwidth(2)
+                    wav.setframerate(22050)
+                    wav.writeframes(b'\0\0' * 22050)
+                metadata.write_text('{"start":0,"duration":1}')
+                output = await render_files(photo, audio, metadata)
+                stream = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-show_streams',
+                    '-of', 'json', str(output)]))['streams'][0]
+                w, h = stream['width'], stream['height']
+                self.assertLess(abs(w / h / (width / height) - 1), 0.01)
+                self.assertEqual(stream['sample_aspect_ratio'], '1:1')
+                frame = subprocess.check_output(['ffmpeg', '-v', 'error', '-threads', '1', '-i', str(output),
+                    '-frames:v', '1', '-threads', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'])
+                for x, channel in ((w // 20, 2), (w - w // 20 - 1, 1)):
+                    index = ((h // 2) * w + x) * 3
+                    pixel = frame[index:index + 3]
+                    self.assertGreater(pixel[channel], 180, (width, height, pixel))
+                    self.assertLess(pixel[0], 60, (width, height, pixel))
+
     async def test_real_jpeg_and_m4a_inputs_are_supported(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
