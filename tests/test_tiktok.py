@@ -13,7 +13,7 @@ from yt_dlp.utils import ExtractorError
 from bot import Job, ReelsBot
 from core import Store, extract_urls, normalize_url, only_links
 from downloader import DownloadError, MAX_BYTES, download
-from tiktok_worker import MAX_REDIRECTS, TikTokError, fetch, main, options, resolve_url
+from tiktok_worker import MAX_REDIRECTS, TikTokError, fetch, main, options, resolve_url, tiktok_extractor
 
 SHORT = 'https://vt.tiktok.com/ZSp1brdRy/'
 VIDEO_ID = '7698500517412097298'
@@ -142,6 +142,42 @@ class RedirectTests(unittest.TestCase):
 
 
 class ExtractorTests(unittest.TestCase):
+    def test_720p_label_does_not_exclude_1280x718_tiktok(self):
+        url = 'https://www.tiktok.com/@tenzer_or1g1nal/video/7699094275820129567/'
+        mirrors = ['https://v16.tiktok.com/clip', 'https://v19.tiktok.com/clip']
+        video = {'width': 1280, 'height': 718, 'playAddr': mirrors[0], 'bitrateInfo': [
+            {'PlayAddr': {'UrlKey': 'v1_h264_720p_557380', 'UrlList': mirrors,
+                          'Width': 1280, 'Height': 718, 'DataSize': '5160440'}},
+            {'PlayAddr': {'UrlKey': 'v2_bytevc1_540p_251145', 'UrlList': ['https://v16.tiktok.com/hevc'],
+                          'Width': 1026, 'Height': 576}}]}
+        post = {'id': '7699094275820129567', 'desc': 'clip', 'video': video}
+        with tempfile.TemporaryDirectory() as tmp, YoutubeDL(options(tmp), auto_init=False) as ydl:
+            extractor = tiktok_extractor()
+            ydl.add_info_extractor(extractor)
+            with patch.object(extractor, '_extract_web_data_and_status', return_value=(post, 0)), \
+                 patch.object(ydl, 'process_info') as process:
+                fetch(ydl, url, tmp)
+            selected = process.call_args.args[0]
+            self.assertIn(selected['url'], mirrors)
+            self.assertEqual((selected['width'], selected['height']), (1280, 718))
+            self.assertEqual((selected['vcodec'], selected['acodec']), ('h264', 'aac'))
+
+    def test_dimensions_stay_per_rendition_and_oversize_is_still_rejected(self):
+        video = {'width': 720, 'height': 1280, 'bitrateInfo': [
+            {'PlayAddr': {'UrlKey': 'v1_h264_720p_800000', 'UrlList': ['https://v16.tiktok.com/large'],
+                          'Width': 720, 'Height': 1284}},
+            {'PlayAddr': {'UrlKey': 'v2_h264_540p_400000', 'UrlList': ['https://v16.tiktok.com/small'],
+                          'Width': 560, 'Height': None}}]}
+        with tempfile.TemporaryDirectory() as tmp, YoutubeDL(options(tmp), auto_init=False) as ydl:
+            extractor = tiktok_extractor()
+            ydl.add_info_extractor(extractor)
+            formats = extractor._extract_web_formats({'video': video})
+            self.assertEqual([(f['width'], f['height']) for f in formats], [(720, 1284), (576, 1024)])
+            with patch.object(ydl, 'extract_info', return_value={**self.info(), 'formats': formats}), \
+                 patch.object(ydl, 'process_info') as process:
+                fetch(ydl, VIDEO)
+            self.assertEqual(process.call_args.args[0]['url'], 'https://v16.tiktok.com/small')
+
     def info(self):
         def media(identifier, **kwargs):
             return {'format_id': identifier, 'url': 'https://media.example/' + identifier + '.mp4',
