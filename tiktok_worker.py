@@ -186,9 +186,27 @@ def fetch_album(ydl, info, directory):
 
 def tiktok_extractor():
     from yt_dlp.extractor.tiktok import TikTokIE as BaseTikTokIE
+    from yt_dlp.utils.traversal import traverse_obj
 
     class TikTokIE(BaseTikTokIE):
         _VALID_URL = BaseTikTokIE._VALID_URL.replace('/video)', '/(?:video|photo))')
+
+        def _extract_web_formats(self, data):
+            formats = super()._extract_web_formats(data)
+            # yt-dlp estimates dimensions from the quality label and aspect ratio:
+            # a 1280x718 stream labelled 720p becomes 1284x720 and fails our cap.
+            # Match exact PlayAddr dimensions to each rendition's own CDN URLs.
+            sizes = {}
+            for addr in traverse_obj(data, ('video', 'bitrateInfo', ..., 'PlayAddr', {dict})):
+                width, height = addr.get('Width'), addr.get('Height')
+                if not all(type(n) is int and n > 0 for n in (width, height)):
+                    continue
+                for url in traverse_obj(addr, ('UrlList', ..., {str})):
+                    sizes[self._proto_relative_url(url)] = width, height
+            for fmt in formats:
+                if fmt['url'] in sizes:
+                    fmt['width'], fmt['height'] = sizes[fmt['url']]
+            return formats
 
         def _parse_aweme_video_web(self, data, webpage_url, identifier, extract_flat=False):
             post = data.get('imagePost')
