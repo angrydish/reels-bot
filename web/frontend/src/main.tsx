@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Bookmark, ChevronDown, Clapperboard, CircleUserRound, Dices, Maximize, MessagesSquare, Minimize, Music2, Play, Trophy, Volume2, VolumeX } from 'lucide-react'
+import { Bookmark, ChevronDown, Clapperboard, CircleUserRound, Dices, Maximize, MessagesSquare, Minimize, Music2, Play, Trophy } from 'lucide-react'
+import { Sound, useVolume, Volume } from './Volume'
 import './style.css'
 import { demoVoters, Profile, reactions, VoteButton, Voters } from './Voters'
 import { api, Post, User, useTimeline, Voter } from './live'
@@ -65,12 +66,15 @@ const icons = [Clapperboard, Trophy, Bookmark, CircleUserRound]
 type Actions = {saved: boolean, vote: number, save(): void, react(i: number): void, inspect(i: number): void}
 const time = (t: number) => `${Math.floor(t/60)}:${String(Math.floor(t%60)).padStart(2, '0')}`
 
-function Card({post, active, preload, ready, muted, toggleSound, actions, progress}: {
+function Card({post, active, preload, ready, sound, actions, progress}: {
   preload:boolean, ready():void
   progress(p:Post, watched:boolean, seconds:number):void
-  post: Post, active: boolean, muted: boolean, toggleSound(): void, actions: Actions
+  post: Post, active: boolean, sound: Sound, actions: Actions
 }) {
   const media = useRef<HTMLVideoElement>(null)
+  useLayoutEffect(()=>{
+    if (!sound.systemOnly) media.current!.volume=sound.level/100
+  },[sound.level,sound.systemOnly])
   const [slide, setSlide] = useState(0)
   const [playing, setPlaying] = useState(false)
   const [elapsed, setElapsed] = useState(0)
@@ -164,7 +168,7 @@ function Card({post, active, preload, ready, muted, toggleSound, actions, progre
     else media.current?.pause()
   }
   return <article aria-label={post.title} style={{'--poster': poster && active ? `url("${poster}")` : 'none'} as React.CSSProperties}>
-    <video ref={media} muted={muted} loop playsInline preload={warm || active ? 'auto' : 'none'}
+    <video ref={media} muted={sound.muted} loop playsInline preload={warm || active ? 'auto' : 'none'}
       src={(active || warm) && !file?.large && src || undefined}
       poster={!album && post.poster || undefined} className={album && !videoSlide ? 'soundtrack' : ''}
       onTimeUpdate={e => setElapsed(e.currentTarget.currentTime)}
@@ -215,12 +219,7 @@ function Card({post, active, preload, ready, muted, toggleSound, actions, progre
         style={{'--progress': `${duration ? elapsed/duration*100 : 0}%`} as React.CSSProperties}
         aria-label="Перемотка" onChange={e => { if (duration) media.current!.currentTime = Number(e.target.value) }}/>
       <small>{time(elapsed)}</small>
-      <button aria-label="Звук" aria-pressed={!muted} onClick={() => {
-        media.current!.muted = !muted
-        toggleSound()
-        if (!muted || playing) return
-        play()
-      }}>{muted ? <VolumeX/> : <Volume2/>}</button>
+      <Volume sound={sound}/>
     </footer>}
   </article>
 }
@@ -230,7 +229,7 @@ function App({user}: {user: User|null}) {
   const [chat, setChat] = useState('')
   const [mode, setMode] = useState(user?'personal':'new')
   const [index, setIndex] = useState(0)
-  const [muted, setMuted] = useState(false)
+  const sound = useVolume()
   const [clean, setClean] = useState(false)
   const [days,setDays] = useState(0)
   const live = useTimeline(user, chat, tab, mode, days)
@@ -322,7 +321,7 @@ function App({user}: {user: User|null}) {
           {order.map((post,i) => user && Math.abs(i-index)>1 ? <article key={post.id}/> :
             <Card key={post.id} post={post} active={order[index] === post} progress={live.progress}
             ready={()=>setBuffered(post.id)} preload={i===index+1 && prefetch===current}
-            muted={muted} toggleSound={() => setMuted(!muted)} actions={{
+            sound={sound} actions={{
               saved: post.saved ?? saved[post.id], vote: post.vote ?? votes[post.id],
               inspect: async filter => {
                 if (user) {
