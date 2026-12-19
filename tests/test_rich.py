@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
-from telegram.error import BadRequest, EndPointNotFound, TimedOut
+from telegram.error import BadRequest, TimedOut
 from telegram.ext import AIORateLimiter, ExtBot
 from telegram.request import HTTPXRequest
 
@@ -29,14 +29,14 @@ class RichTests(unittest.IsolatedAsyncioTestCase):
         self.store.set_auto_delete(-100, True)
         self.service = ReelsBot(self.store, [-100])
         self.message = SimpleNamespace(chat_id=-100, message_id=42, message_thread_id=7, is_topic_message=True,
-            text='/rich ' + URL, entities=(), caption_entities=(), caption=None, reply_to_message=None,
+            text=URL, entities=(), caption_entities=(), caption=None,
             from_user=SimpleNamespace(full_name='Аня <b>'), sender_chat=None, delete=AsyncMock(), reply_text=AsyncMock())
         self.update = SimpleNamespace(message=self.message, effective_chat=SimpleNamespace(id=-100))
         self.context = SimpleNamespace(args=[URL])
         self.bot = SimpleNamespace(do_api_request=AsyncMock(return_value={'message_id': 123}))
 
     async def job(self):
-        await self.service.rich(self.update, self.context)
+        await self.service.receive(self.update, self.context)
         return self.service.queue.get_nowait()
 
     async def test_default_album_timeout_does_not_fall_back_or_delete(self):
@@ -59,12 +59,11 @@ class RichTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.db.execute('SELECT file_id FROM attachments ORDER BY position').fetchall(),
                          [('a',), ('b',), ('song',)])
 
-    async def test_reply_uses_hidden_caption_url_and_command_id_with_cached_media(self):
-        self.context.args = []
-        self.message.text = '/rich'
+    async def test_hidden_caption_url_with_cached_media(self):
+        self.message.text = None
         self.message.is_topic_message = False
-        self.message.reply_to_message = SimpleNamespace(message_id=35, text=None, caption='Глянь', entities=(),
-            caption_entities=[SimpleNamespace(type='text_link', url=IG)], delete=AsyncMock())
+        self.message.caption = 'Глянь'
+        self.message.caption_entities = [SimpleNamespace(type='text_link', url=IG)]
         self.store.mark_sent(-100, 35, IG, 'album')
         self.store.cache_media(-100, IG, CACHE, 'album')
         job = await self.job()
@@ -78,42 +77,28 @@ class RichTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(slides['blocks'][0]['photo']['media'], 'a')
         self.assertEqual(slides['blocks'][1]['video']['media'], 'b')
         self.assertEqual(music['audio']['media'], 'song')
-        self.assertEqual(self.store.sent_kind(-100, 42, IG), 'rich')
+        self.assertEqual(self.store.sent_kind(-100, 42, IG), 'album')
         self.assertEqual(self.store.sent_kind(-100, 35, IG), 'album')
         self.assertEqual(self.store.cached_media(-100, IG), (CACHE, 'album'))
         self.message.delete.assert_not_awaited()
-        self.message.reply_to_message.delete.assert_not_awaited()
         self.service.pending.clear()
-        await self.service.rich(self.update, self.context)
+        await self.service.receive(self.update, self.context)
         self.assertTrue(self.service.queue.empty())
 
-    async def test_invalid_input_and_allowlist(self):
-        for text in ('/rich', '/rich ' + URL + ' ' + IG, '/rich https://youtube.com/shorts/BGQWPY4IigY'):
-            self.message.text = text
-            await self.service.rich(self.update, self.context)
+    async def test_allowlist(self):
         self.update.effective_chat.id = -99
-        self.message.text = '/rich ' + URL
-        await self.service.rich(self.update, self.context)
-        self.assertEqual(self.message.reply_text.await_count, 3)
+        await self.service.receive(self.update, self.context)
         self.assertTrue(self.service.queue.empty())
 
-    async def test_single_video_does_not_trigger_normal_send_or_deletion(self):
-        with patch('reels_bot.bot.download', AsyncMock(return_value=Path('video.mp4'))):
-            with self.assertRaisesRegex(DownloadError, 'нужен альбом'):
-                await self.service.process(await self.job(), self.bot)
-        self.message.delete.assert_not_awaited()
-        self.assertFalse(self.store.was_sent(-100, 42, URL))
-
-    async def test_rejection_or_unknown_result_never_sends_duplicate(self):
+    async def test_unknown_result_never_sends_duplicate(self):
         self.store.cache_media(-100, URL, CACHE, 'album')
         job = await self.job()
-        for error in (BadRequest('BAD_REQUEST'), EndPointNotFound('no method'), TimedOut(), {}):
-            self.bot.do_api_request = AsyncMock(side_effect=[error])
-            with self.assertRaises(DownloadError):
-                await self.service.process(job, self.bot)
-            self.bot.do_api_request.assert_awaited_once()
-            self.assertFalse(self.store.was_sent(-100, 42, URL))
-            self.assertIsNone(self.store.toggle_vote(-100, 123, 1, 0))
+        self.bot.do_api_request.return_value = {}
+        with self.assertRaises(DownloadError):
+            await self.service.process(job, self.bot)
+        self.bot.do_api_request.assert_awaited_once()
+        self.assertFalse(self.store.was_sent(-100, 42, URL))
+        self.assertIsNone(self.store.toggle_vote(-100, 123, 1, 0))
 
     async def test_real_ptb_multipart_contains_slideshow_audio_keyboard_and_topic(self):
         calls = []
