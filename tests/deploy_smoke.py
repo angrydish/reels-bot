@@ -34,6 +34,7 @@ def main(image):
                 'while True:\n marker.mark()\n time.sleep(1)\n')
         compose = {'services': {'bot': {
             'image': '${BOT_IMAGE:?required}', 'pull_policy': 'never', 'restart': 'unless-stopped',
+            'network_mode': 'none',
             'command': ['python', '-c', loop], 'environment': {'SMOKE_FAIL': '${SMOKE_FAIL:-0}'},
             'volumes': [f'{root / "tmp"}:/tmp'], 'read_only': True,
             'cap_drop': ['ALL'], 'security_opt': ['no-new-privileges:true'],

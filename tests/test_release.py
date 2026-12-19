@@ -124,6 +124,8 @@ class ReleaseBundleTests(unittest.TestCase):
         (self.root/'deploy').mkdir()
         (self.root/'deploy/compose.prod.yaml').write_text('services: {}\n')
         (self.root/'deploy/deploy.py').write_text('# Deployment entrypoint\n')
+        (self.root/'deploy/update.py').write_text('# Manual updater\n')
+        (self.root/'update.sh').write_text('#!/bin/bash\n')
         (self.root/'.env').write_text('NEVER_INCLUDE_REAL_TOKEN\n')
         (self.root/'secrets').mkdir()
         (self.root/'secrets/cookies.txt').write_text('NEVER_INCLUDE_COOKIES\n')
@@ -139,9 +141,12 @@ class ReleaseBundleTests(unittest.TestCase):
         archive = by_name['reels-bot-v1.0.0-deploy.tar.gz']
         with tarfile.open(archive) as tar:
             self.assertEqual(set(tar.getnames()), {'reels-bot-v1.0.0/' + name for name in
-                ('VERSION', 'deploy/compose.prod.yaml', 'deploy/deploy.py', 'release.json', '.env.example',
+                ('VERSION', 'deploy/compose.prod.yaml', 'deploy/deploy.py', 'deploy/update.py', 'update.sh',
+                 'release.json', '.env.example',
                  'DEPLOYMENT.md', 'CONTRIBUTING.md', 'CHANGELOG.md')})
             for member in tar:
+                if member.name.endswith('/update.sh'):
+                    self.assertEqual(member.mode, 0o755)
                 data = tar.extractfile(member).read()
                 self.assertNotIn(b'NEVER_INCLUDE', data)
                 self.assertEqual(member.uid, 0)

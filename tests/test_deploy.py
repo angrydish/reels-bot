@@ -12,6 +12,7 @@ from unittest.mock import patch
 from deploy.deploy import Deployer, DeploymentError, deployment_lock, read_payload
 from deploy.dispatch import configuration, dispatch
 from deploy.package_privacy import check_private
+from deploy.update import Updater
 
 IMAGE = 'ghcr.io/angrydish/reels-bot@sha256:' + 'a' * 64
 OLD = 'sha256:' + 'b' * 64
@@ -81,6 +82,56 @@ class DeployTests(unittest.TestCase):
         def sleep(seconds):
             self.now += seconds
         return Deployer(self.root, run=runner, clock=lambda: self.now, sleep=sleep)
+
+    def updater(self, runner, version='1.2.1'):
+        def docker(command, **kwargs):
+            if command[1] == 'buildx':
+                return SimpleNamespace(stdout=json.dumps({'digest': IMAGE.split('@')[1]}))
+            if command[1:] == ['image', 'inspect', IMAGE]:
+                return SimpleNamespace(stdout=json.dumps([{
+                    'Os': 'linux', 'Architecture': 'amd64', 'Id': 'sha256:' + 'a' * 64,
+                    'Config': {'Labels': {'org.opencontainers.image.source': 'https://github.com/angrydish/reels-bot',
+                                          'org.opencontainers.image.version': version,
+                                          'org.opencontainers.image.revision': 'd' * 40}}}]))
+            return runner(command, **kwargs)
+        return Updater(self.root, run=docker, clock=lambda: self.now, sleep=self.deployer(runner).sleep)
+
+    def test_manual_update_from_local_image_retry_then_offline_rollback(self):
+        runner = FakeDocker()
+        updater = self.updater(runner)
+        updater.rollout(lambda: updater.prepare_version('1.2.1', IMAGE))
+        self.assertEqual(runner.image, IMAGE)
+        self.assertIn(['pull', IMAGE], [c[0] for c in runner.calls])
+        self.assertFalse(any(c[0][0] == 'login' for c in runner.calls))
+        # Docker inspect .Image returns the local ID, not Compose's registry ref.
+        runner.image = 'sha256:' + 'a' * 64
+        runner.calls.clear()
+        updater.rollout(lambda: updater.prepare_version('1.2.1'))
+        self.assertFalse(any('stop' in c[0] for c in runner.calls))
+        runner.calls.clear()
+        with patch('deploy.deploy.MIN_FREE_BYTES', 10**20):
+            updater.rollout(updater.prepare_rollback, pulling=False)
+        self.assertEqual(runner.image, OLD)
+        self.assertFalse(any(c[0][0] in ('pull', 'login') for c in runner.calls))
+        self.assertEqual(updater.previous(OLD), 'sha256:' + 'a' * 64)
+
+    def test_manual_rejects_mismatched_pin_before_pull_and_bad_version_before_stop(self):
+        runner = FakeDocker()
+        updater = self.updater(runner, version='1.1.1')
+        with self.assertRaisesRegex(DeploymentError, 'digest'):
+            updater.rollout(lambda: updater.prepare_version('1.2.1', IMAGE[:-1] + 'b'))
+        self.assertFalse(any(c[0][0] == 'pull' for c in runner.calls))
+        with self.assertRaisesRegex(DeploymentError, 'version'):
+            updater.rollout(lambda: updater.prepare_version('1.2.1'))
+        self.assertFalse(any('stop' in c[0] for c in runner.calls))
+
+    def test_manual_refuses_rollback_from_stale_actions_record(self):
+        runner = FakeDocker()
+        updater = self.updater(runner)
+        updater.record(IMAGE, 'sha256:' + 'c' * 64, 'old-backup')
+        with self.assertRaisesRegex(DeploymentError, 'No verified'):
+            updater.rollout(updater.prepare_rollback, pulling=False)
+        self.assertFalse(any('stop' in c[0] for c in runner.calls))
 
     def test_payload_rejects_mutable_foreign_or_injected_images_without_echoing_token(self):
         good = {'image': IMAGE, 'actor': 'angrydish', 'registry_token': TOKEN}
