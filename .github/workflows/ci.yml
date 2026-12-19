@@ -109,7 +109,8 @@ jobs:
           container=$(docker run --rm -d -p 127.0.0.1::8000 --memory=192m --cpus=0.5 --pids-limit=32 \
             --read-only "ghcr.io/angrydish/reels-bot:v$(cat VERSION)-web")
           trap 'docker rm -f "$container"' EXIT
-          export WEB_ORIGIN="http://$(docker port "$container" 8000/tcp)"
+          WEB_ORIGIN="http://$(docker port "$container" 8000/tcp)"
+          export WEB_ORIGIN
           curl --retry 8 --retry-connrefused --retry-all-errors --retry-delay 1 -fsS "$WEB_ORIGIN/health"
           CHROME_BIN=$(command -v google-chrome) node tests/browser/feed.cjs
 
