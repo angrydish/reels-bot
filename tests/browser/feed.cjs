@@ -4,7 +4,8 @@ const assert = require('node:assert/strict')
 
 async function check(browser) {
   const page = await browser.newPage({viewport:{width:375,height:812}, isMobile:true, hasTouch:true})
-  const errors = [], writes = [], feeds = []
+  const errors = [], writes = [], feeds = [], external = []
+  let health = 0, sdk = 0, logins = 0, rejectLogin = false, blockSdk = false
   page.on('pageerror', error => errors.push(error.message))
   page.setDefaultTimeout(15000)
   const chat = {id:'-101', name:'Друзья'}
@@ -16,11 +17,19 @@ async function check(browser) {
   const origin = process.env.WEB_ORIGIN
   await page.route('**/*', route => {
     const url = new URL(route.request().url())
-    if (url.origin !== origin) return route.abort()
+    if (url.origin !== origin) { external.push(url.origin); return route.abort() }
+    if (url.pathname.startsWith('/telegram-web-app.')) {
+      if (++sdk===1 || blockSdk) return route.abort()
+      return route.continue()
+    }
     const reply = json => route.fulfill({json})
     switch (url.pathname) {
-      case '/health': return reply({mode:'live'})
-      case '/api/session': return reply({id:123,name:'Нина'})
+      case '/health': return ++health===1 ? route.abort() : reply({mode:'live'})
+      case '/api/session':
+        logins++
+        if (rejectLogin) return route.fulfill({status:401,json:{detail:'expired_init'}})
+        if (route.request().headers()['x-telegram-init-data']!=='test-only') return route.abort()
+        return reply({id:123,name:'Нина'})
       case '/api/feed':
         feeds.push(url.searchParams.get('sort'))
         return reply({posts,unseen:3,cursor:'',more:false,chats:[chat]})
@@ -34,9 +43,13 @@ async function check(browser) {
         return route.continue()
     }
   })
-  await page.goto(origin)
+  await page.goto(origin+'/#tgWebAppData=test-only')
+  await page.locator('#boot').waitFor()
   await page.waitForFunction(()=>document.querySelectorAll('video')[1]?.buffered.length)
   assert.equal(feeds[0], 'personal')
+  assert.equal(health,2)
+  assert.equal(sdk,2)
+  assert.deepEqual(external,[])
   const [current, next] = await page.locator('video').elementHandles()
   assert(await current.evaluate(el=>!el.muted && !el.paused))
   assert(await next.evaluate(el=>el.paused && el.currentTime===0))
@@ -48,6 +61,17 @@ async function check(browser) {
   await page.getByText('Профиль').tap()
   await page.getByText('История просмотров · 1').waitFor()
   assert.equal(feeds.at(-1),'history')
+  rejectLogin=true
+  await page.reload()
+  await page.getByText(/Данные запуска устарели/).waitFor()
+  assert.equal(logins,2)
+  rejectLogin=false
+  await page.getByText('Повторить').click()
+  await page.locator('.feed').waitFor()
+  blockSdk=true
+  await page.reload()
+  await page.getByText(/Не удалось загрузить библиотеку Telegram/).waitFor()
+  assert.equal(logins,3)
   assert.deepEqual(errors,[])
 }
 
@@ -57,6 +81,6 @@ async function main() {
     args:['--autoplay-policy=no-user-gesture-required'],
   })
   try { await check(browser) } finally { await browser.close() }
-  console.log('Mobile feed, sound, next video buffer, progress and history: OK')
+  console.log('Local SDK, retry, login errors, mobile feed, sound, buffer and history: OK')
 }
 main().catch(error=>{console.error(error); process.exitCode=1})

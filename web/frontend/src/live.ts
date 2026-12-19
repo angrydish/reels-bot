@@ -13,13 +13,42 @@ type Page = {posts: Post[], chats: Chat[], more: boolean, unseen:number, cursor:
 type Leaders = [string, number][]
 export type Stats = {watched:number, metrics: number[], authors: Leaders, fans: Leaders, recipients: Leaders, poop: Leaders}
 
+const messages: Record<string,string> = {
+  missing_init: 'Telegram не передал данные для входа. Закрой Видик и открой его из меню бота.',
+  expired_init: 'Данные запуска устарели. Закрой Видик и открой снова через Telegram.',
+  invalid_init: 'Не удалось подтвердить вход. Открой Видик через основного бота.',
+  missing_cookie: 'Браузер не передал cookie входа. Проверь настройки cookies или открой Видик в приложении Telegram.',
+  expired_session: 'Сеанс завершён. Открой Видик заново через Telegram.',
+  membership_unavailable: 'Telegram не ответил на проверку доступа. Попробуй ещё раз.',
+}
+
 export async function api<T>(url: string, method='GET', init?: string): Promise<T> {
   const headers: Record<string,string> = {'X-Vidik':'1'}
   if (init) headers['X-Telegram-Init-Data'] = init
-  const response = await fetch(url, {method, headers, cache:'no-store', keepalive:url.includes('/progress?')})
-  if (!response.ok) throw Error(response.status === 401 ? 'Открой Видик заново через Telegram.' :
-    response.status === 403 ? 'Нет доступа к беседе. Проверь членство и права бота.' : 'Не удалось загрузить данные.')
-  return response.json()
+  // Only retry reads and login, never replay a vote or another user action.
+  const retry = method==='GET' || url==='/api/session'
+  for (let attempt=0;;attempt++) {
+    const controller = new AbortController()
+    const timer = window.setTimeout(()=>controller.abort(), url.startsWith('/api/feed') ? 15000 : 8000)
+    let response:Response | undefined
+    try {
+      response = await fetch(url, {method, headers, signal:controller.signal,
+        cache:'no-store', keepalive:url.includes('/progress?')})
+      const body = await response.json()
+      if (response.ok) return body
+      throw Error(messages[body?.detail] || (response.status===401 ? messages.expired_session :
+        response.status===403 ? 'Нет доступа к беседе. Проверь членство и права бота.' : 'Не удалось загрузить данные.'))
+    } catch (error) {
+      if (retry && !attempt && (!response || response.status>=500 || controller.signal.aborted)) {
+        await new Promise(resolve=>setTimeout(resolve,500))
+        continue
+      }
+      if (controller.signal.aborted) throw Error('Сервер долго не отвечает. Проверь подключение и VPN.')
+      if (!response) throw Error('Нет связи с Видиком. Проверь интернет или попробуй другую сеть.')
+      if (error instanceof SyntaxError) throw Error('Не удалось получить ответ от Видика. Проверь подключение.')
+      throw error
+    } finally { clearTimeout(timer) }
+  }
 }
 
 export function useTimeline(user: User | null, chat: string, tab: number, mode: string, days: number) {
@@ -32,6 +61,7 @@ export function useTimeline(user: User | null, chat: string, tab: number, mode: 
   const [stats,setStats] = useState<Stats>()
   const [more,setMore] = useState(false)
   const [error,setError] = useState('')
+  const [loading,setLoading] = useState(!!user)
   const generation = useRef(0)
   const pending = useRef(false)
   const offset = useRef(0)
@@ -82,13 +112,13 @@ export function useTimeline(user: User | null, chat: string, tab: number, mode: 
     } catch (e) {
       if (current===generation.current) fail(e as Error)
     } finally {
-      if (current===generation.current) pending.current=false
+      if (current===generation.current) { pending.current=false;setLoading(false) }
     }
   }
   useEffect(()=>{
     if (!user) return
     const current = ++generation.current
-    setPosts([]); setError(''); setStats(undefined); setMore(false)
+    setPosts([]); setError(''); setStats(undefined); setMore(false); setLoading(true)
     void Promise.all(writes.current.values()).then(()=>{
       if (current!==generation.current) return
       void load(true)
@@ -124,5 +154,5 @@ export function useTimeline(user: User | null, chat: string, tab: number, mode: 
       update(p.id,{saved})
     } catch (e) { fail(e as Error) }
   }
-  return {posts,chats,stats,more,error,load,votes,save,selected,setSelected,progress,unseen}
+  return {posts,chats,stats,more,error,loading,load,votes,save,selected,setSelected,progress,unseen}
 }
