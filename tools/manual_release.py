@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from deploy.package_privacy import PACKAGES, check_private
+from deploy.package_privacy import check_packages
 from .release import (DIGEST_RE, GitHub, IMAGE, ROOT, ReleaseError, bundle, git,
                       merged_pr, publish_release, validate_project, verify_image)
 
@@ -65,10 +65,9 @@ def check_main(api, sha, version):
     if tag and (tag['object']['type'] != 'commit' or tag['object']['sha'] != sha):
         raise ReleaseError('Version tag already reserved for another commit')
     try:
-        for package in PACKAGES:
-            check_private(api.token, package=package, allow_missing=True)
+        check_packages(api.token, allow_missing=True)
     except ValueError as exc:
-        raise ReleaseError('Cannot confirm private GHCR package. Check gh auth refresh -h github.com -s read:packages') from exc
+        raise ReleaseError('Cannot confirm GHCR visibility. Check gh auth refresh -h github.com -s read:packages') from exc
 
 
 def push(tag, image_id, existing):
@@ -151,8 +150,7 @@ def release(check_only):
             push(*component)
         pinned = push(tag, image_id, existing)
         check_main(api, sha, version)
-        for package in PACKAGES:
-            check_private(api.token, package=package)
+        check_packages(api.token)
         run('bash', 'tools/promote.sh', cwd=src)
         notes, assets = bundle(version, sha, pinned, pr['number'], root=src,
                                destination=ROOT / 'dist' / ('v' + version))

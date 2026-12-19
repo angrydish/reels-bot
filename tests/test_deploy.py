@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from deploy.deploy import Deployer, DeploymentError, deployment_lock, read_payload
 from deploy.dispatch import configuration, dispatch
-from deploy.package_privacy import check_private
+from deploy.package_privacy import check_packages
 from deploy.update import MiniApp, Updater
 
 IMAGE = 'ghcr.io/angrydish/reels-bot@sha256:' + 'a' * 64
@@ -381,21 +381,32 @@ class DispatchTests(unittest.TestCase):
 
 
 class PackagePrivacyTests(unittest.TestCase):
-    def test_only_private_package_is_accepted(self):
-        for visibility in ('public', 'internal', None):
-            with self.assertRaisesRegex(ValueError, 'must be private'):
-                check_private(TOKEN, open_url=lambda *a, **kw: io.BytesIO(json.dumps({'visibility': visibility}).encode()))
-        check_private(TOKEN, open_url=lambda *a, **kw: io.BytesIO(b'{"visibility":"private"}'))
+    def test_public_packages_require_public_source(self):
+        def metadata(request, **kwargs):
+            value = repo if '/repos/' in request.full_url else packages
+            return io.BytesIO(json.dumps({'visibility': value}).encode())
+        repo = packages = 'public'
+        check_packages(TOKEN, open_url=metadata)
+        repo = 'private'
+        with self.assertRaisesRegex(ValueError, 'private source'):
+            check_packages(TOKEN, open_url=metadata)
+        packages = 'private'
+        check_packages(TOKEN, open_url=metadata)
+        for repo, packages in (('internal', 'public'), ('public', None), (None, 'private')):
+            with self.assertRaises(ValueError):
+                check_packages(TOKEN, open_url=metadata)
 
     def test_only_first_publication_can_accept_404(self):
-        def missing(*args, **kwargs):
+        def missing(request, **kwargs):
+            if '/repos/' in request.full_url:
+                return io.BytesIO(b'{"visibility":"public"}')
             raise HTTPError('unused', 404, 'missing', {}, None)
-        check_private(TOKEN, allow_missing=True, open_url=missing)
+        check_packages(TOKEN, allow_missing=True, open_url=missing)
         with self.assertRaises(ValueError):
-            check_private(TOKEN, open_url=missing)
+            check_packages(TOKEN, open_url=missing)
 
     def test_permission_error_is_not_treated_as_a_new_package(self):
         def forbidden(*args, **kwargs):
             raise HTTPError('unused', 403, TOKEN, {}, None)
         with self.assertRaisesRegex(ValueError, '^Cannot verify package privacy: HTTP 403$'):
-            check_private(TOKEN, allow_missing=True, open_url=forbidden)
+            check_packages(TOKEN, allow_missing=True, open_url=forbidden)

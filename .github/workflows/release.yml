@@ -68,7 +68,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Require a private package and authenticate temporarily
+      - name: Check repository and package visibility and authenticate temporarily
         run: |
           python3 deploy/package_privacy.py --allow-missing
           CONFIG=$(mktemp -d "$RUNNER_TEMP/reels-registry.XXXXXX")

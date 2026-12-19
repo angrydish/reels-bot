@@ -9,10 +9,8 @@ from urllib.request import Request, urlopen
 PACKAGES = ('reels-bot', 'reels-bot-web', 'reels-bot-caddy')
 
 
-def check_private(token, *, allow_missing=False, open_url=urlopen, package='reels-bot'):
-    if package not in PACKAGES:
-        raise ValueError('Unknown package')
-    request = Request('https://api.github.com/users/angrydish/packages/container/' + package,
+def visibility(token, path, open_url, *, allow_missing=False):
+    request = Request('https://api.github.com/' + path,
         headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
                  'X-GitHub-Api-Version': '2022-11-28'})
     try:
@@ -20,17 +18,26 @@ def check_private(token, *, allow_missing=False, open_url=urlopen, package='reel
             data = json.loads(response.read(65536))
     except HTTPError as exc:
         if exc.code == 404 and allow_missing:
-            return  # First publication in GHCR is private by default.
+            return 'missing'
         raise ValueError(f'Cannot verify package privacy: HTTP {exc.code}') from None
-    if data.get('visibility') != 'private':
-        raise ValueError('Refusing to publish: GHCR package must be private')
+    value = data.get('visibility')
+    if value not in ('public', 'private'):
+        raise ValueError(f'Cannot verify visibility: {path}')
+    return value
+
+
+def check_packages(token, *, allow_missing=False, open_url=urlopen):
+    repo = visibility(token, 'repos/angrydish/reels-bot', open_url)
+    for package in PACKAGES:
+        access = visibility(token, 'users/angrydish/packages/container/' + package,
+                            open_url, allow_missing=allow_missing)
+        if access == 'public' and repo != 'public':
+            raise ValueError(f'Refusing to publish private source to public package {package}')
 
 
 if __name__ == '__main__':
     try:
-        for package in PACKAGES:
-            check_private(os.environ['REGISTRY_TOKEN'], package=package,
-                          allow_missing='--allow-missing' in sys.argv[1:])
+        check_packages(os.environ['REGISTRY_TOKEN'], allow_missing='--allow-missing' in sys.argv[1:])
     except Exception as exc:
         print(str(exc) if isinstance(exc, ValueError) else 'Cannot verify GHCR package privacy')
         raise SystemExit(1)
