@@ -1,0 +1,8 @@
+[extend]
+useDefault = true
+
+# Public rendition labels in the TikTok dimension regression test.
+[[allowlists]]
+condition = "AND"
+paths = ['''^tests/test_tiktok\.py$''']
+regexes = ['''^(v1_h264_720p_557380|v2_bytevc1_540p_251145)$''']

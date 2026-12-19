@@ -71,7 +71,7 @@
 
 - [PR #1](https://github.com/angrydish/reels-bot/pull/1) прошёл обязательные проверки и слит squash merge без обхода защиты. [Release and deploy 41501579475](https://github.com/angrydish/reels-bot/actions/runs/41501579475) автоматически выпустил и установил [v1.0.0](https://github.com/angrydish/reels-bot/releases/tag/v1.0.0), commit `74345e902bea89c23d792a6ca0f77e1ec29b34b0`.
 - Проверены `immutable=true`, четыре файла релиза и SHA256 digest каждого. GHCR-образ `ghcr.io/angrydish/reels-bot@sha256:997f10b787b1b3b9582c37bfd0252b90ed2c6d89f9e9c3111d4fc0dbf840093c` развёрнут без пересборки; на VPS совпали version/revision labels, healthcheck и реальный polling успешны, рестартов нет.
-- GitHub deployment `production` привязан к `v1.0.0` и точному commit. Amnezia и skyhopper сохранили container ID, время запуска и счётчик рестартов относительно состояния непосредственно перед этим rollout. Skyhopper до начала rollout уже имел новое время запуска; в рамках настройки релизов его не перезапускали.
+- GitHub deployment `production` привязан к `v1.0.0` и точному commit. У соседних контейнеров при обновлении не изменились ID, время запуска и счётчики перезапусков.
 - Настоящий [повторный запуск 41502327016](https://github.com/angrydish/reels-bot/actions/runs/41502327016) переиспользовал образ `v1.0.0` по digest, пропустил сборку, заново выполнил тесты и принял неизменные файлы immutable релиза. `deploy=false` оставил production deployment пропущенным.
 - Обнаружено некритичное runner-only предупреждение Buildx post-action: раннее удаление общего Docker config убирало и метаданные builder. Patch `1.0.1` изолирует registry config и применяет его только к login/pull/push, не к Buildx. Производственные scripts, Compose и схема SQLite не меняются.
 
@@ -91,7 +91,7 @@
 - Сначала из нового каталога запущен прежний локальный образ, без сборки и скачивания. После проверки старта выполнен полный [GitHub Actions run 41495058615](https://github.com/angrydish/reels-bot/actions/runs/41495058615): тесты, публикация приватного образа и реальный SSH-деплой прошли успешно.
 - Развёрнут commit `8af60f2`, образ `ghcr.io/angrydish/reels-bot@sha256:4a3ebc1c51bea995f10aafed9f6ede44e93bcc831af3b954ffe2696c1fe2bf6b`. На VPS подтверждены `healthy`, успешный Telegram polling, живой worker и нулевой счётчик рестартов; повторная проверка рабочей базы вернула `ok`.
 - Проверены production-монтирования, cookies только для чтения, дисковый `/tmp`, read-only rootfs и лимиты 384 МиБ / 64 PID. Прежний образ и оба снимка данных сохранены. Токен и cookies не выводились и не передавались в GitHub.
-- `amnezia-awg2` и `skyhopper-score` сохранили прежние container ID, время запуска и счётчики рестартов. Docker daemon, firewall и конфигурация VPN не менялись; клиентское VPN-соединение отдельно не проверялось.
+- Соседние контейнеры сохранили прежние ID, время запуска и счётчики перезапусков. Настройки Docker и сети не менялись.
 - После успешного ручного деплоя включён `AUTO_DEPLOY=true`. На VPS фактически около 2 ГиБ RAM; лимиты бота не повышались. После скачивания образа осталось около **2,64 ГиБ** диска; автоматическая очистка не выполнялась.
 
 Проверены запуск, Telegram polling и целостность базы. Реальная отправка конкретной Instagram/YouTube-публикации в ходе этого развёртывания не выполнялась: итоговый пользовательский smoke-check — `/status` и тестовая ссылка в Telegram. Активный runtime находится в `/opt/reels-bot`; старый `docker compose up` из `/root/reels-bot` больше не используется.
