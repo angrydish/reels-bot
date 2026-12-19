@@ -9,8 +9,11 @@ services:
     environment:
       PYTHONDONTWRITEBYTECODE: "1"
       VIDIK_ENABLED: ${VIDIK_ENABLED:-false}
+      VIDIK_CACHE_DIR: /cache
+      VIDIK_CACHE_MB: ${VIDIK_CACHE_MB:-200}
     volumes:
       - ./data:/app/data
+      - ./media-cache:/cache
       - ./secrets:/app/secrets:ro
       # Disk, NOT tmpfs: downloads must not consume the VPS's scarce RAM.
       - ./tmp:/tmp
@@ -37,9 +40,15 @@ services:
     environment:
       VIDIK_MODE: live
       VIDIK_CHAT_IDS: ${VIDIK_CHAT_IDS:-}
+      VIDIK_CACHE_DIR: /cache
+      VIDIK_CACHE_MB: ${VIDIK_CACHE_MB:-200}
+      VIDIK_PRELOAD: ${VIDIK_PRELOAD:-2}
+      VIDIK_API_ID: ${VIDIK_API_ID:-}
+      VIDIK_API_HASH: ${VIDIK_API_HASH:-}
     secrets: [bot_token]
     volumes:
       - ./data:/data
+      - ./media-cache:/cache
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]

@@ -5,6 +5,8 @@ import os
 import sqlite3
 import time
 import unittest
+import tempfile
+from unittest.mock import patch
 from types import SimpleNamespace
 from urllib.parse import urlencode
 
@@ -13,6 +15,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from live import Telegram, configure
+from disk import Disk, MIB
+from mtmedia import MTMedia
 from reels_bot.core import Store
 from reels_bot.publications import Publications
 
@@ -113,6 +117,77 @@ class API(unittest.TestCase):
         self.db.execute('UPDATE attachments SET file_size=30000000')
         self.assertEqual(self.client.get('/api/posts/1/media/0').status_code,413)
         self.assertEqual(self.calls.count('getFile'),1)
+
+    def test_large_cached_media_still_requires_membership(self):
+        self.login()
+        with tempfile.TemporaryDirectory() as root:
+            self.tg.disk = Disk(root, 30*MIB)
+            self.db.execute('UPDATE attachments SET file_size=?',(21*MIB,))
+            with self.tg.disk.path('private-file').open('wb') as f:
+                f.write(b'hello')
+                f.truncate(21*MIB)
+            self.assertFalse(self.client.get('/api/feed').json()['posts'][0]['files'][0]['large'])
+            url = '/api/posts/1/media/0'
+            response = self.client.get(url, headers={'Range':'bytes=1-3'})
+            self.assertEqual(response.status_code,206)
+            self.assertEqual(response.content,b'ell')
+            self.assertEqual(self.client.get(url,headers={'Range':'bytes=90000000-'}).status_code,416)
+            self.allowed.clear()
+            self.assertEqual(self.client.get(url).status_code,404)
+            self.assertNotIn('getFile',self.calls)
+
+    def test_large_mtproto_ranges(self):
+        self.login()
+        self.db.execute('UPDATE attachments SET file_size=?',(21*MIB,))
+        self.tg.mt = MTMedia('test-only',1,'test')
+        offsets = []
+        async def chunks(fid,offset,limit):
+            offsets.append((offset,limit))
+            yield b'a'*MIB
+            yield b'b'*MIB
+        async def get(chat,mid,replies):
+            self.assertEqual((chat,mid),(-101,1))
+            return SimpleNamespace(video=None,document=None,audio=None,animation=None)
+        self.tg.mt.client = SimpleNamespace(stream_media=chunks,get_messages=get)
+        result = self.client.get('/api/posts/1/media/0',headers={'Range':f'bytes={2*MIB-3}-{2*MIB+1}'})
+        self.assertEqual(result.content,b'aaabb')
+        self.assertEqual(result.status_code,206)
+        self.assertEqual(offsets,[(1,2)])
+        self.assertNotIn('getFile',self.calls)
+
+    def test_complete_download_populates_cache(self):
+        self.login()
+        async def download(request):
+            if request.url.path.endswith('.mp4'):
+                return httpx.Response(200,stream=httpx.ByteStream(b'abcdef'))
+            return self.transport(request)
+        self.tg.client = httpx.AsyncClient(base_url='https://api.telegram.org',
+                                           transport=httpx.MockTransport(download))
+        with tempfile.TemporaryDirectory() as root, patch('disk.shutil.disk_usage',return_value=SimpleNamespace(free=500*MIB)):
+            self.tg.disk = Disk(root, 10)
+            self.db.execute('UPDATE attachments SET file_size=6')
+            url = '/api/posts/1/media/0'
+            self.assertEqual(self.client.get(url).content,b'abcdef')
+            self.assertEqual(self.client.get(url,headers={'Range':'bytes=-3'}).content,b'def')
+            self.assertEqual(self.calls.count('getFile'),1)
+
+    def test_lru_reader_lock_and_partial_download(self):
+        with tempfile.TemporaryDirectory() as root, patch('disk.shutil.disk_usage',return_value=SimpleNamespace(free=500*MIB)):
+            disk = Disk(root,8)
+            for name in ('one','two'):
+                disk.reserve(name,4).write(b'1234')
+            os.utime(disk.path('one'),(1,1))
+            os.utime(disk.path('two'),(2,2))
+            with disk.open('one',4):
+                writer=disk.reserve('three',4)
+                self.assertFalse(disk.path('two').exists())
+                writer.write(b'12')
+                self.assertIsNone(disk.open('three',4))
+                self.assertIsNone(disk.reserve('three',4))
+                self.assertIsNone(disk.reserve('four',4))
+                writer.close()
+            self.assertFalse(list(disk.root.glob('*.part')))
+            self.assertTrue(disk.path('one').exists())
 
     def test_pagination_filters_before_limit(self):
         self.login()

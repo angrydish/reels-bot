@@ -23,6 +23,7 @@ from reels_bot.downloader import (MAX_ALBUM_ITEMS, DownloadError, download, phot
 from reels_bot.healthcheck import HealthMarker
 from reels_bot.publications import Publications, attachment, rich_files
 from reels_bot.vk_bridge import VKBridge, VKConfig, VKJob
+from web.backend.disk import seed_video
 
 LOG = logging.getLogger('reels_bot')
 HELP = ('Кидай ссылку на Instagram, kkinstagram.com, YouTube Shorts или TikTok — пришлю видео сюда.\n'
@@ -332,6 +333,8 @@ class ReelsBot:
                         # Passing a plain file handle makes PTB read the entire file into RAM.
                         upload = InputFile(stream, filename=media.name, read_file_handle=False)
                         sent = await self.send_media(bot, message, upload, kind, author, music=music)
+                    if kind == 'video':
+                        await self.cache_upload(chat, attachment(sent, kind), media)
                 if kind == 'photo':
                     photos = getattr(sent, 'photo', ())
                     file_id = photos[-1].file_id if photos else None
@@ -353,6 +356,11 @@ class ReelsBot:
                 await message.delete()
             except TelegramError:
                 await message.reply_text('Видео отправлено, но удалить ссылку не получилось. Проверь право бота на удаление сообщений.')
+
+    async def cache_upload(self, chat, item, path):
+        if (item['kind'] == 'video' and chat in self.publications.chats
+                and os.getenv('VIDIK_ENABLED') == 'true' and os.getenv('VIDIK_CACHE_DIR')):
+            await asyncio.to_thread(seed_video, item.get('file_id'), item.get('file_size'), path)
 
     async def send_rich(self, bot, message, url, author, data, *, cached=False):
         # PTB 22.8 supports new Bot API endpoints via do_api_request. Nested
@@ -399,6 +407,9 @@ class ReelsBot:
             if cached and data['audio']:
                 files.append({'kind': 'audio', 'file_id': data['audio']})
         self.publications.save(message, mid, url, author, files)
+        if not cached:
+            for item, (path, _) in zip(files, data['items']):
+                await self.cache_upload(message.chat_id, item, path)
         if files and data['audio_status'] != 'failed':
             slides = files[:len(data['items'])]
             audio = files[-1]['file_id'] if data['audio'] else None
@@ -452,6 +463,9 @@ class ReelsBot:
                     kind = item['kind'] if cached else item[1]
                     saved.append(attachment(result, kind))
                 self.store.mark_album_part(chat, source, url, offset, first, saved)
+                if not cached:
+                    for item, (path, _) in zip(saved, items[offset:offset+count]):
+                        await self.cache_upload(chat, item, path)
             anchor = first if anchor is None else anchor
             files.extend(saved)
             offset += count
@@ -583,6 +597,7 @@ class ReelsBot:
                 with video.open('rb') as stream:
                     upload = InputFile(stream, filename='photo-music.mp4', read_file_handle=False)
                     sent = await self.send_media(bot, message, upload, 'video', author, music_video=True)
+                await self.cache_upload(chat, attachment(sent, 'video'), video)
             if getattr(sent, 'video', None):
                 self.store.cache_media(chat, cache_key, sent.video.file_id, 'video')
         return sent

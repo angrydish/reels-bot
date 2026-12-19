@@ -18,6 +18,8 @@ from fastapi import Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
 from timeline import page, summary, voters
+from disk import Disk, MIB
+from mtmedia import MTMedia
 
 LOG = logging.getLogger('vidik.startup')
 
@@ -51,12 +53,41 @@ def verify(raw, token):
         raise startup_error(401, 'invalid_init') from None
 
 
+def limits(header, size):
+    if not header:
+        return 0, size-1
+    left, right = header[6:].split('-')
+    start = int(left) if left else max(0, size-int(right))
+    end = min(int(right), size-1) if left and right else size-1
+    if start > end:
+        raise HTTPException(416, headers={'Content-Range':f'bytes */{size}'})
+    return start, end
+
+
+async def local_chunks(stream, start, end):
+    stream.seek(start)
+    remaining = end-start+1
+    while remaining:
+        block = stream.read(min(65536, remaining))
+        if not block:
+            raise RuntimeError('Incomplete disk read')
+        remaining -= len(block)
+        yield block
+
+
 class Telegram:
     def __init__(self, token):
         self.token = token
         self.client = httpx.AsyncClient(base_url='https://api.telegram.org', timeout=12,
                                         limits=httpx.Limits(max_connections=12), trust_env=False)
         self.slots = asyncio.Semaphore(4)
+        self.disk = Disk.configured()
+        if os.getenv('VIDIK_CACHE_DIR'):
+            self.disk.reserve()
+        self.mt = None
+        api_id, api_hash = os.getenv('VIDIK_API_ID'), os.getenv('VIDIK_API_HASH')
+        if api_id and api_hash:
+            self.mt = MTMedia(token, int(api_id), api_hash)
 
     async def call(self, method, **params):
         try:
@@ -73,38 +104,100 @@ class Telegram:
         return (info['status'] in ('creator', 'administrator', 'member') or
                 info['status'] == 'restricted' and info.get('is_member') is True)
 
-    async def stream(self, item, byte_range):
+    async def stream(self, item, byte_range, origin=None):
         if byte_range and not re.fullmatch(r'bytes=(?:\d{1,15}-\d{0,15}|-\d{1,15})', byte_range):
             raise HTTPException(416)
-        if (item['file_size'] or 0) > 20 * 1024**2:
-            raise HTTPException(413)
         if self.slots.locked():
             raise HTTPException(503)
         await self.slots.acquire()
-        upstream = None
-        try:
-            info = await self.call('getFile', file_id=item['file_id'])
-            path = info.get('file_path')
-            if not path or not re.fullmatch(r'[\w./-]+', path) or '..' in path:
-                raise HTTPException(404)
-            request = self.client.build_request('GET', f'/file/bot{self.token}/{path}',
-                headers={'Range': byte_range} if byte_range else {})
-            upstream = await self.client.send(request, stream=True)
-            if upstream.status_code not in (200, 206):
-                raise HTTPException(416 if upstream.status_code == 416 else 502)
-        except BaseException as exc:
+        upstream = stream = writer = source = None
+        size = item['file_size']
+        fid = item['file_id']
+        first = None
+
+        async def cleanup():
             self.slots.release()
+            if writer:
+                writer.close()
+            if stream:
+                stream.close()
             if upstream:
                 await upstream.aclose()
+            if source:
+                await source.aclose()
+
+        try:
+            if origin:
+                stream = self.disk.open(fid, size)
+            info = None
+            if not stream and (size or 0) <= 20*MIB:
+                try:
+                    info = await self.call('getFile', file_id=fid)
+                except HTTPException:
+                    if size or not self.mt or not origin:
+                        raise
+            if not info:
+                if stream:
+                    size = os.fstat(stream.fileno()).st_size
+                elif self.mt and origin:
+                    try:
+                        resolved, actual = await asyncio.wait_for(self.mt.resolve(fid, origin), 30)
+                        size = actual or size
+                        if not size:
+                            raise ValueError
+                    except Exception:
+                        LOG.warning('MTProto document unavailable')
+                        raise HTTPException(502) from None
+                else:
+                    raise HTTPException(413)
+                start, end = limits(byte_range, size)
+                status = 206 if byte_range else 200
+                headers = {'Content-Length':str(end-start+1)}
+                if byte_range:
+                    headers['Content-Range'] = f'bytes {start}-{end}/{size}'
+                if stream:
+                    source = local_chunks(stream, start, end)
+                else:
+                    source = self.mt.chunks(resolved, start, end)
+                    try:
+                        first = await asyncio.wait_for(anext(source), 30)
+                    except Exception:
+                        LOG.warning('MTProto media unavailable')
+                        raise HTTPException(502) from None
+                complete = start == 0 and end == size-1
+            else:
+                path = info.get('file_path')
+                if not path or not re.fullmatch(r'[\w./-]+', path) or '..' in path:
+                    raise HTTPException(404)
+                request = self.client.build_request('GET', f'/file/bot{self.token}/{path}',
+                    headers={'Range': byte_range} if byte_range else {})
+                upstream = await self.client.send(request, stream=True)
+                status = upstream.status_code
+                if status not in (200, 206):
+                    raise HTTPException(416 if status == 416 else 502)
+                headers = {k: upstream.headers[k] for k in ('content-range', 'content-length') if k in upstream.headers}
+                size = info.get('file_size') or size
+                complete = status == 200 or (size and headers.get('content-range') == f'bytes 0-{size-1}/{size}')
+                source = upstream.aiter_raw(65536)
+            if origin and not stream and complete:
+                writer = self.disk.reserve(fid, size)
+        except BaseException as exc:
+            await cleanup()
             if isinstance(exc, httpx.HTTPError):
                 raise HTTPException(502) from None
             raise
 
         async def chunks():
             try:
-                async for chunk in upstream.aiter_raw(65536):
+                if first:
+                    if writer:
+                        writer.write(first)
+                    yield first
+                async for chunk in source:
+                    if writer:
+                        writer.write(chunk)
                     yield chunk
-            except httpx.HTTPError:
+            except Exception:
                 raise RuntimeError('Media transfer interrupted') from None
 
         class MediaResponse(StreamingResponse):
@@ -112,13 +205,11 @@ class Telegram:
                 try:
                     await super().__call__(scope, receive, send)
                 finally:
-                    self.slots.release()
-                    await upstream.aclose()
+                    await cleanup()
 
-        headers = {k: upstream.headers[k] for k in ('content-range', 'content-length') if k in upstream.headers}
         headers.update({'Accept-Ranges': 'bytes', 'Cache-Control': 'private, no-store'})
         mime = {'video': 'video/mp4', 'audio': 'audio/mp4', 'photo': 'image/jpeg'}[item['kind']]
-        return MediaResponse(chunks(), status_code=upstream.status_code,
+        return MediaResponse(chunks(), status_code=status,
                              headers=headers, media_type=mime)
 
 
@@ -146,6 +237,8 @@ def configure(app, *, telegram=None, database=None):
             yield
         finally:
             await tg.client.aclose()
+            if tg.mt:
+                await tg.mt.close()
             db.close()
 
     app.router.lifespan_context = lifespan
@@ -159,7 +252,8 @@ def configure(app, *, telegram=None, database=None):
         if len(sessions) > 1024:
             sessions.popitem(last=False)
         response.set_cookie(cookie, key, secure=True, httponly=True, samesite='strict', max_age=3600)
-        return {'id': user['id'], 'name': user['first_name']}
+        return {'id': user['id'], 'name': user['first_name'],
+                'preload':max(0,min(3,int(os.getenv('VIDIK_PRELOAD') or 2)))}
 
     async def identity(request: Request, response: Response):
         response.headers['Cache-Control'] = 'private, no-store'
@@ -203,7 +297,7 @@ def configure(app, *, telegram=None, database=None):
             raise HTTPException(400)
         if cursor and (sort != 'personal' or not re.fullmatch(r'\d{1,18}:[0-3]:-?\d{1,18}:-?\d{1,18}', cursor)):
             raise HTTPException(400)
-        return page(db, chats, user['id'], sort, offset, days, cursor)
+        return page(db, chats, user['id'], sort, offset, days, cursor, tg.mt is not None, tg.disk)
 
     @app.get('/api/stats')
     async def stats(days: int = 0, chats=Depends(scope), user=Depends(identity)):
@@ -257,7 +351,15 @@ def configure(app, *, telegram=None, database=None):
                           (post['id'], position)).fetchone()
         if not item:
             raise HTTPException(404)
-        return await tg.stream(item, request.headers.get('range'))
+        mid = post['message']
+        if not item['file_size'] or item['file_size']>20*MIB:
+            # Legacy albums keep reactions on a separate summary message.
+            part = db.execute('''SELECT message,part FROM album_parts WHERE chat=? AND source=? AND url=?
+                AND part BETWEEN 0 AND ? ORDER BY part DESC LIMIT 1''',
+                (post['chat'],post['source'],post['url'],position)).fetchone()
+            if part:
+                mid = part['message'] + position - part['part']
+        return await tg.stream(item, request.headers.get('range'), (post['chat'], mid))
 
     @app.get('/api/posts/{pid}/avatar/{uid}')
     async def avatar(uid: int, post=Depends(publication)):

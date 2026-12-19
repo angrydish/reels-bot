@@ -104,11 +104,25 @@ class MiniApp:
 
     def configure(self):
         env = self.config
+        api_id, api_hash = env.get('VIDIK_API_ID'), env.get('VIDIK_API_HASH')
+        if (api_id or api_hash) and not (re.fullmatch('[1-9][0-9]{0,9}', api_id or '')
+                                       and re.fullmatch('[a-fA-F0-9]{32}', api_hash or '')):
+            raise DeploymentError('Set both VIDIK_API_ID and VIDIK_API_HASH or leave both empty')
+        if (not re.fullmatch('[0-3]', env.get('VIDIK_PRELOAD') or '2') or
+                not re.fullmatch('[0-9]{1,4}', env.get('VIDIK_CACHE_MB') or '200')):
+            raise DeploymentError('Check VIDIK_PRELOAD (0..3) and VIDIK_CACHE_MB (0..9999)')
         if (not re.fullmatch('[a-z0-9-]{1,63}', env.get('DUCKDNS_NAME', ''))
                 or not re.fullmatch(r'\s*-\d+(\s*,\s*-\d+)*\s*', env.get('VIDIK_CHAT_IDS', ''))
                 or env.get('DATABASE_PATH', 'data/bot.sqlite3') not in ('data/bot.sqlite3', '/app/data/bot.sqlite3')
                 or not env.get('BOT_TOKEN') or env['BOT_TOKEN'] == 'PUT_TOKEN_HERE'):
             raise DeploymentError('Check BOT_TOKEN, VIDIK_CHAT_IDS, DUCKDNS_NAME and DATABASE_PATH in .env')
+        cache = self.root / 'media-cache'
+        cache.mkdir(mode=0o700, exist_ok=True)
+        if cache.is_symlink() or cache.stat().st_uid != os.geteuid():
+            raise DeploymentError('Invalid media cache directory')
+        if cache.stat().st_gid != self.group:
+            os.chown(cache, -1, self.group)
+        cache.chmod(0o2770)
         secret = self.root / 'secrets' / 'duckdns'
         if self.preview and not secret.exists():
             source = self.root.parent / 'vidik-preview' / 'secrets' / 'duckdns'
