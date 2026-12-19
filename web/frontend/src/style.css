@@ -82,6 +82,9 @@ nav button { flex: 1; height: 50px; flex-direction: column; color: #9c9ba5; font
 .page img { width: 64px; height: 96px; object-fit: cover; border-radius: 9px; }
 .page b { flex-shrink: 0; }
 .empty { display: grid; place-items: center; padding: 28px; height: 100%; text-align: center; }
+.retry { text-align:center; line-height:1.45; }
+.retry button { background:var(--accent); color:#101114; font-weight:650; padding:12px 22px;
+  justify-content:center; width:fit-content; margin:18px auto; border-radius:24px; }
 .page select { background: #212228; color: white; padding: 8px; border-radius: 12px; margin-bottom: 12px; }
 .person img { border-radius: 50%; }
 a { pointer-events: auto; color: var(--accent); text-decoration: none; font-size: 14px; }

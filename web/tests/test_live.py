@@ -85,6 +85,24 @@ class API(unittest.TestCase):
         Publications(self.db, [])
         self.assertEqual(self.client.get('/api/feed').status_code,403)
 
+    def test_startup_diagnostics_are_redacted_and_fail_closed(self):
+        with self.assertLogs('vidik.startup') as logs:
+            self.assertEqual(self.client.post('/api/session').json()['detail'], 'missing_init')
+            invalid = self.client.post('/api/session', headers={'X-Telegram-Init-Data':'secret-marker'})
+            self.assertEqual(invalid.json()['detail'], 'invalid_init')
+            self.assertEqual(self.login(age=650).json()['detail'], 'expired_init')
+            self.assertEqual(self.client.get('/api/feed').json()['detail'], 'missing_cookie')
+            self.login()
+            async def offline(request):
+                raise httpx.ConnectError('secret-marker')
+            self.tg.client = httpx.AsyncClient(base_url='https://api.telegram.org',
+                                               transport=httpx.MockTransport(offline))
+            result = self.client.get('/api/feed')
+            self.assertEqual(result.status_code,503)
+            self.assertEqual(result.json(),{'detail':'membership_unavailable'})
+        self.assertNotIn('secret-marker',str(logs.output))
+        self.assertNotIn('Аня',str(logs.output))
+
     def test_range_proxy(self):
         self.login()
         response = self.client.get('/api/posts/1/media/0', headers={'Range':'bytes=2-4'})

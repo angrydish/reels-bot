@@ -16,13 +16,34 @@ type MiniApp = {
   requestFullscreen?(): void
   setHeaderColor(color: string): void
 }
-const telegram = (window as Window & { Telegram?: {WebApp: MiniApp} }).Telegram?.WebApp
-telegram?.ready()
-telegram?.expand()
-if (telegram?.isVersionAtLeast('7.7')) telegram.disableVerticalSwipes()
-if (telegram?.isVersionAtLeast('8.0') && ['android', 'android_x', 'ios'].includes(telegram.platform)) {
-  telegram.setHeaderColor('#101114')
-  if (!telegram.isFullscreen) telegram.requestFullscreen?.()
+function loadTelegram():Promise<MiniApp> {
+  const host = window as Window & { Telegram?: {WebApp: MiniApp} }
+  if (host.Telegram?.WebApp) return Promise.resolve(host.Telegram.WebApp)
+  return new Promise((resolve,reject)=>{
+    const timer = window.setTimeout(()=>reject(Error('Не удалось загрузить библиотеку Telegram. Проверь подключение.')),8000)
+    function load(retry:boolean) {
+      const script = document.createElement('script')
+      script.src = '/telegram-web-app.baa788a6.js'
+      script.onload = ()=>{
+        clearTimeout(timer)
+        if (host.Telegram?.WebApp) resolve(host.Telegram.WebApp)
+        else reject(Error('Не удалось запустить библиотеку Telegram. Обнови приложение Telegram.'))
+      }
+      script.onerror = ()=>{
+        if (retry) { window.setTimeout(()=>load(false),500); return }
+        clearTimeout(timer)
+        reject(Error('Не удалось загрузить библиотеку Telegram. Проверь подключение.'))
+      }
+      document.head.appendChild(script)
+    }
+    load(true)
+  })
+}
+
+function Retry({message}:{message:string}) {
+  return <div className="retry" role="alert">{message}
+    <button onClick={()=>location.reload()}>Повторить</button>
+  </div>
 }
 
 const demoChats = [
@@ -296,7 +317,8 @@ function App({user}: {user: User|null}) {
           const el = e.currentTarget
           setIndex(Math.round(el.scrollTop / el.clientHeight))
         }}>
-          {!order.length && <div className="empty">{live.error || 'Пока нет публикаций'}</div>}
+          {!order.length && <div className="empty">{live.error ? <Retry message={live.error}/> :
+            live.loading ? 'Загружаем ленту…' : 'Пока нет публикаций'}</div>}
           {order.map((post,i) => user && Math.abs(i-index)>1 ? <article key={post.id}/> :
             <Card key={post.id} post={post} active={order[index] === post} progress={live.progress}
             ready={()=>setBuffered(post.id)} preload={i===index+1 && prefetch===current}
@@ -331,7 +353,7 @@ function App({user}: {user: User|null}) {
           onClick={() => setClean(!clean)}>{clean ? <Minimize size={19}/> : <Maximize size={19}/>}</button>
       </> : <div className="page" key={`${tab}-${chat}`}>
         {!user && <em>Демо</em>}<h1>{tabs[tab]}</h1>
-        {live.error && <p>{live.error}</p>}
+        {live.error && <Retry message={live.error}/>}
         {user && (tab===1 || tab===3) && <select aria-label="Период" value={days} onChange={e=>setDays(+e.target.value)}>
           <option value="0">За всё время</option><option value="7">За неделю</option><option value="30">За месяц</option>
         </select>}
@@ -362,8 +384,19 @@ function App({user}: {user: User|null}) {
 
 const root = createRoot(document.getElementById('root')!)
 async function start() {
-  const {mode} = await api<{mode:string}>('/health')
-  const user = mode==='demo' ? null : await api<User>('/api/session','POST',telegram?.initData)
+  const ready = loadTelegram().then(telegram=>{
+    // Let Telegram reveal the loading screen even while /health is retrying.
+    telegram.ready()
+    telegram.expand()
+    if (telegram.isVersionAtLeast('7.7')) telegram.disableVerticalSwipes()
+    if (telegram.isVersionAtLeast('8.0') && ['android', 'android_x', 'ios'].includes(telegram.platform)) {
+      telegram.setHeaderColor('#101114')
+      if (!telegram.isFullscreen) telegram.requestFullscreen?.()
+    }
+    return telegram
+  })
+  const [telegram,{mode}] = await Promise.all([ready,api<{mode:string}>('/health')])
+  const user = mode==='demo' ? null : await api<User>('/api/session','POST',telegram.initData)
   root.render(<App user={user}/>)
 }
-start().catch(e=>root.render(<main><div className="empty">{e.message}</div></main>))
+start().catch(e=>root.render(<main><div className="empty"><Retry message={e.message}/></div></main>))

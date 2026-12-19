@@ -2,6 +2,7 @@
 import asyncio
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -18,8 +19,18 @@ from fastapi.responses import StreamingResponse
 
 from timeline import page, summary, voters
 
+LOG = logging.getLogger('vidik.startup')
+
+
+def startup_error(status, reason):
+    # Only fixed reason codes, never URLs, headers, chat IDs or Telegram responses.
+    LOG.warning('Mini App startup: %s', reason)
+    return HTTPException(status, detail=reason)
+
 
 def verify(raw, token):
+    if not raw:
+        raise startup_error(401, 'missing_init')
     try:
         pairs = parse_qsl(raw, strict_parsing=True, max_num_fields=32)
         fields = dict(pairs)
@@ -31,13 +42,13 @@ def verify(raw, token):
         if not hmac.compare_digest(supplied, hmac.digest(secret, data.encode(), 'sha256')):
             raise ValueError
         if not -30 <= time.time() - int(fields['auth_date']) <= 600:
-            raise ValueError
+            raise startup_error(401, 'expired_init')
         user = json.loads(fields['user'])
         if type(user['id']) is not int or user['id'] <= 0 or not user['first_name']:
             raise ValueError
         return user
     except (KeyError, ValueError, TypeError):
-        raise HTTPException(401) from None
+        raise startup_error(401, 'invalid_init') from None
 
 
 class Telegram:
@@ -58,10 +69,7 @@ class Telegram:
         raise HTTPException(502)
 
     async def member(self, chat, user):
-        try:
-            info = await self.call('getChatMember', chat_id=chat, user_id=user)
-        except HTTPException:
-            return False
+        info = await self.call('getChatMember', chat_id=chat, user_id=user)
         return (info['status'] in ('creator', 'administrator', 'member') or
                 info['status'] == 'restricted' and info.get('is_member') is True)
 
@@ -155,20 +163,31 @@ def configure(app, *, telegram=None, database=None):
 
     async def identity(request: Request, response: Response):
         response.headers['Cache-Control'] = 'private, no-store'
-        session = sessions.get(request.cookies.get(cookie))
+        key = request.cookies.get(cookie)
+        if not key:
+            raise startup_error(401, 'missing_cookie')
+        session = sessions.get(key)
         if not session or session[0] < time.monotonic():
-            raise HTTPException(401)
+            raise startup_error(401, 'expired_session')
         if request.method != 'GET' and request.headers.get('x-vidik') != '1':
             raise HTTPException(403)
         return session[1]
 
     async def scope(chat: int = 0, user=Depends(identity)):
         chats = []
+        unavailable = False
         for group in groups:
-            if (not chat or chat == group) and enabled(group) and await tg.member(group, user['id']):
-                chats.append(group)
+            if (chat and chat != group) or not enabled(group):
+                continue
+            try:
+                if await tg.member(group, user['id']):
+                    chats.append(group)
+            except HTTPException:
+                unavailable = True
         if not chats:
-            raise HTTPException(403)
+            if unavailable:
+                raise startup_error(503, 'membership_unavailable')
+            raise startup_error(403, 'no_access')
         return chats
 
     async def publication(pid: int, user=Depends(identity)):
