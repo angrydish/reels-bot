@@ -79,6 +79,22 @@ function Card({post, active, preload, ready, sound, actions, progress}: {
   const [playing, setPlaying] = useState(false)
   const [elapsed, setElapsed] = useState(0)
   const [duration, setDuration] = useState(0)
+  const [dragTime,setDragTime] = useState<number|null>(null)
+  const position = dragTime ?? elapsed
+  function seek(seconds:number) {
+    if (!duration || !media.current) return
+    setElapsed(seconds)
+    media.current.currentTime = seconds
+  }
+  function scrub(e:React.PointerEvent<HTMLInputElement>) {
+    const bar = e.currentTarget
+    if (!bar.hasPointerCapture(e.pointerId)) return
+    const {left,width} = bar.getBoundingClientRect()
+    const seconds = duration * Math.min(1,Math.max(0,(e.clientX-left)/width))
+    setDragTime(seconds)
+    // Keep the thumb responsive even while a previous Range request is pending.
+    if (e.type==='pointerup' || !media.current?.seeking) seek(seconds)
+  }
   const [failed, setFailed] = useState(false)
   const [photoReady,setPhotoReady] = useState(false)
   const album = post.slides.length > 0
@@ -158,6 +174,7 @@ function Card({post, active, preload, ready, sound, actions, progress}: {
   }, [active,src,file?.large])
   useEffect(()=>{
     const el=media.current!
+    setDragTime(null)
     setElapsed(el.currentTime)
     setDuration(el.duration || 0)
     setFailed(!!el.error)
@@ -215,10 +232,17 @@ function Card({post, active, preload, ready, sound, actions, progress}: {
       {post.link ? <a href={post.link}>К публикации ↗</a> : <small><Music2 size={14}/> Ночной маршрут · Видик</small>}
     </section>
     {src && !file?.large && <footer>
-      <input type="range" min="0" max={duration || 1} step=".01" value={elapsed}
-        style={{'--progress': `${duration ? elapsed/duration*100 : 0}%`} as React.CSSProperties}
-        aria-label="Перемотка" onChange={e => { if (duration) media.current!.currentTime = Number(e.target.value) }}/>
-      <small>{time(elapsed)}</small>
+      <input type="range" min="0" max={duration || 1} step=".01" value={position}
+        style={{'--progress': `${duration ? position/duration*100 : 0}%`} as React.CSSProperties}
+        aria-label="Перемотка" onChange={e => seek(e.target.valueAsNumber)}
+        onPointerDown={e=>{
+          if (!e.isPrimary || e.button!==0 || !duration) return
+          e.preventDefault()
+          e.currentTarget.setPointerCapture(e.pointerId)
+          scrub(e)
+        }}
+        onPointerMove={scrub} onPointerUp={scrub} onLostPointerCapture={()=>setDragTime(null)}/>
+      <small>{time(position)}</small>
       <Volume sound={sound}/>
     </footer>}
   </article>
