@@ -162,7 +162,7 @@ class MiniApp:
         if not self.enabled:
             return
         for service in self.services:
-            _, info = self.updater.pull(version + '-' + service)
+            _, info = self.updater.pull(version, component=service)
             labels = info['Config'].get('Labels') or {}
             if (info['Os'] != 'linux' or info['Architecture'] != 'amd64'
                     or labels.get('org.opencontainers.image.revision') != revision
@@ -329,11 +329,20 @@ class Updater(Deployer):
             return {}
         return json.loads(path.read_text()).get('miniapp', {})
 
-    def pull(self, version, expected=None):
-        tag = IMAGE_REPOSITORY + ':v' + version
+    def pull(self, version, expected=None, *, component=''):
+        if not VERSION.fullmatch(version) or component not in ('', 'web', 'caddy'):
+            raise DeploymentError('Invalid release or component')
+        repo = IMAGE_REPOSITORY
+        if component:
+            if tuple(map(int, version.split('.'))) >= (2, 7, 0):
+                repo += '-' + component
+            else:
+                version += '-' + component
+        tag = repo + ':v' + version
         manifest = self.docker('buildx', 'imagetools', 'inspect', tag, '--format', '{{json .Manifest}}')
-        image = IMAGE_REPOSITORY + '@' + json.loads(manifest)['digest']
-        if not IMAGE_RE.fullmatch(image) or (expected and image != expected):
+        digest = json.loads(manifest)['digest']
+        image = repo + '@' + digest
+        if not re.fullmatch('sha256:[0-9a-f]{64}', digest) or (expected and image != expected):
             raise DeploymentError('Unexpected registry digest')
         log('Pulling ' + image)
         self.docker('pull', image, timeout=600)

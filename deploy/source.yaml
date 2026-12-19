@@ -1,4 +1,5 @@
 services:
   bot:
-    image: ${COMPOSE_PROJECT_NAME}-bot:source
+    image: ghcr.io/angrydish/reels-bot:latest
+    pull_policy: missing
     build: .

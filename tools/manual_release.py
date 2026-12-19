@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from deploy.package_privacy import check_private
+from deploy.package_privacy import PACKAGES, check_private
 from .release import (DIGEST_RE, GitHub, IMAGE, ROOT, ReleaseError, bundle, git,
                       merged_pr, publish_release, validate_project, verify_image)
 
@@ -23,7 +23,7 @@ def registry(tag):
     digest = json.loads(result.stdout)['digest']
     if not DIGEST_RE.fullmatch(digest):
         raise ReleaseError('Unexpected GHCR digest')
-    return IMAGE + '@' + digest
+    return tag.split(':')[0] + '@' + digest
 
 
 def run(*args, cwd=ROOT, env=None):
@@ -65,7 +65,8 @@ def check_main(api, sha, version):
     if tag and (tag['object']['type'] != 'commit' or tag['object']['sha'] != sha):
         raise ReleaseError('Version tag already reserved for another commit')
     try:
-        check_private(api.token)
+        for package in PACKAGES:
+            check_private(api.token, package=package, allow_missing=True)
     except ValueError as exc:
         raise ReleaseError('Cannot confirm private GHCR package. Check gh auth refresh -h github.com -s read:packages') from exc
 
@@ -83,6 +84,31 @@ def push(tag, image_id, existing):
     if not pinned or pinned not in (digests or []):
         raise ReleaseError('Remote digest does not match the tested image')
     return pinned
+
+
+def miniapp(src, version, sha, check_only):
+    results = []
+    for part in ('web', 'caddy'):
+        tag = f'{IMAGE}-{part}:v{version}'
+        existing = None if check_only else registry(tag)
+        if existing:
+            run('docker', 'pull', existing)
+            run('docker', 'tag', existing, tag)
+        else:
+            run('docker', 'build', '--platform', 'linux/amd64', '--provenance=false',
+                '--label', 'org.opencontainers.image.source=https://github.com/angrydish/reels-bot',
+                '--label', 'org.opencontainers.image.revision=' + sha,
+                '--label', 'org.opencontainers.image.version=' + version,
+                '--label', 'io.vidik.component=' + part, '--label', 'io.vidik.version=' + version,
+                '-t', tag, part, cwd=src)
+        info = json.loads(subprocess.check_output(['docker','image','inspect',tag], text=True))[0]
+        labels = info['Config']['Labels']
+        if (labels.get('org.opencontainers.image.revision') != sha or
+                labels.get('io.vidik.component') != part or labels.get('io.vidik.version') != version):
+            raise ReleaseError('Unexpected Mini App release metadata')
+        run('bash', 'tools/miniapp.sh', 'verify', part, cwd=src)
+        results.append((tag, info['Id'], existing))
+    return results
 
 
 def release(check_only):
@@ -116,12 +142,18 @@ def release(check_only):
             archive.seek(0)
             subprocess.run(['tar', '-xf', '-'], stdin=archive, cwd=src, check=True)
         image_id = build_and_test(src, version, sha, existing)
+        components = miniapp(src, version, sha, check_only)
         if check_only:
             print('Checks passed; nothing published:', image_id)
             return
         check_main(api, sha, version)
+        for component in components:
+            push(*component)
         pinned = push(tag, image_id, existing)
         check_main(api, sha, version)
+        for package in PACKAGES:
+            check_private(api.token, package=package)
+        run('bash', 'tools/promote.sh', cwd=src)
         notes, assets = bundle(version, sha, pinned, pr['number'], root=src,
                                destination=ROOT / 'dist' / ('v' + version))
         print(publish_release(api, version, sha, notes, assets))

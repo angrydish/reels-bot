@@ -27,7 +27,7 @@ unset token
 chmod 600 secrets/duckdns
 ```
 
-5. Из клона запусти `docker compose up -d --build` и проверь `docker compose ps`. Для готовых образов используй `./update.sh 2.6.0` после публикации и `./update.sh status`. Перенос старого демо поддерживает именно `update.sh`. Проверь `https://vidik.<метка>.duckdns.org:27341/health` (`mode: live`). При первой выдаче сертификата DNS-проверка может занять время.
+5. Из клона запусти `docker compose up -d --build --pull never` или [скачай готовые образы](DEPLOYMENT.md#установка-из-клона) через `docker compose pull && docker compose up -d --no-build --pull never`. Проверь `docker compose ps`. Перенос старого демо поддерживает именно `update.sh`. Проверь `https://vidik.<метка>.duckdns.org:27341/health` (`mode: live`). При первой выдаче сертификата DNS-проверка может занять время.
 6. В BotFather → Bot Settings → Menu Button у **того же бота** укажи `https://vidik.<метка>.duckdns.org:27341/`. Открой приложение через меню и отправь ссылку в выбранную группу. Публикации из старого кэша не импортируются.
 
 ## Лента и история

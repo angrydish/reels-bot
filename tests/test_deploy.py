@@ -148,6 +148,19 @@ class DeployTests(unittest.TestCase):
             updater.rollout(lambda: updater.prepare_version('1.2.1'))
         self.assertFalse(any('stop' in c[0] for c in runner.calls))
 
+    def test_registry_migration_pins_digest_in_correct_package(self):
+        updater = self.updater(FakeDocker())
+        repo, digest = IMAGE.split('@')
+        for version, part, tag, repository in (
+                ('2.6.1', 'web', repo + ':v2.6.1-web', repo),
+                ('2.7.0', 'web', repo + '-web:v2.7.0', repo + '-web'),
+                ('2.10.0', 'caddy', repo + '-caddy:v2.10.0', repo + '-caddy')):
+            with patch.object(updater, 'docker', side_effect=[json.dumps({'digest':digest}), '', '[{}]']) as docker:
+                ref, _ = updater.pull(version, component=part)
+                self.assertIn(tag, docker.call_args_list[0].args)
+                self.assertEqual(ref, repository + '@' + digest)
+                self.assertEqual(docker.call_args_list[1].args, ('pull',ref))
+
     def test_manual_refuses_rollback_from_stale_actions_record(self):
         runner = FakeDocker()
         updater = self.updater(runner)

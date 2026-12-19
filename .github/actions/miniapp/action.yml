@@ -18,7 +18,7 @@ runs:
       run: |
         [[ "$PART" == web || "$PART" == caddy ]]
         version=$(cat VERSION)
-        tag="ghcr.io/angrydish/reels-bot:v$version-$PART"
+        tag="ghcr.io/angrydish/reels-bot-$PART:v$version"
         existing=''
         if [[ "$PUBLISH" == true ]]; then
           existing=$(python3 - "$version" "$PART" <<'PY'
@@ -42,6 +42,8 @@ runs:
         load: true
         tags: ${{ steps.image.outputs.tag }}
         labels: |
+          org.opencontainers.image.source=https://github.com/angrydish/reels-bot
+          org.opencontainers.image.version=${{ steps.image.outputs.version }}
           org.opencontainers.image.revision=${{ github.sha }}
           io.vidik.component=${{ inputs.part }}
           io.vidik.version=${{ steps.image.outputs.version }}
@@ -53,6 +55,8 @@ runs:
         TAG: ${{ steps.image.outputs.tag }}
       run: |
         test "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$TAG")" = "$GITHUB_SHA"
+        test "$(docker inspect -f '{{index .Config.Labels "io.vidik.component"}}' "$TAG")" = "$PART"
+        test "$(docker inspect -f '{{index .Config.Labels "io.vidik.version"}}' "$TAG")" = "$(cat VERSION)"
         bash tools/miniapp.sh verify "$PART"
     - if: inputs.publish == 'true' && steps.image.outputs.existing == ''
       shell: bash

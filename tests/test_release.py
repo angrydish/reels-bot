@@ -274,6 +274,11 @@ class APIAndIdentityTests(unittest.TestCase):
             registry_image('1.0.0', 'actor', 'SECRET_TOKEN', open_url)
         status = 200
         self.assertEqual(registry_image('1.0.0', 'actor', 'SECRET_TOKEN', open_url), PINNED)
+        for part in ('web','caddy'):
+            ref = registry_image('2.7.0', 'actor', 'SECRET_TOKEN', open_url, component=part)
+            self.assertEqual(ref, IMAGE + '-' + part + '@' + DIGEST)
+            self.assertIn('reels-bot-' + part + '%3Apull', requests[-2].full_url)
+            self.assertTrue(requests[-1].full_url.endswith('/reels-bot-' + part + '/manifests/v2.7.0'))
         self.assertTrue(all('SECRET_TOKEN' not in request.full_url for request in requests))
 
     def test_github_permission_errors_are_sanitized_and_not_treated_as_missing(self):

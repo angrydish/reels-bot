@@ -19,6 +19,14 @@ runs:
         services=$(VIDIK_ENABLED=true DUCKDNS_NAME=sample VIDIK_CHAT_IDS=-101 \
           docker compose config --services | sort | paste -sd,)
         test "$services" = bot,caddy,web
+        VIDIK_ENABLED=true DUCKDNS_NAME=sample VIDIK_CHAT_IDS=-101 \
+          docker compose config --format json | python3 -c '
+        import json, sys
+        for name, config in json.load(sys.stdin)["services"].items():
+            suffix = "" if name == "bot" else "-" + name
+            assert config["image"] == f"ghcr.io/angrydish/reels-bot{suffix}:latest"
+            assert config["build"]["context"] and config["pull_policy"] == "missing"
+        '
     - name: Offline tests (1 CPU, 384 MiB, read-only)
       shell: bash
       env:
