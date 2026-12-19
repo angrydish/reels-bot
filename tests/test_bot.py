@@ -403,7 +403,25 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         video.write_bytes(b'test music mp4')
         return video
 
-    async def test_music_button_is_added_only_when_audio_was_found(self):
+    async def test_auto_music_uses_video_cache_and_preserves_source(self):
+        self.store.set_auto_delete(-100, True)
+        self.service = ReelsBot(self.store, vidik_chats=[-100])
+        self.message.from_user.id = 42
+        self.store.cache_media(-100, URL, 'photo-id', 'photo', music=True)
+        with patch('reels_bot.bot.render_music', AsyncMock(side_effect=self.fake_music_render)) as render:
+            await self.service.process(Job(self.message, [URL], True), self.bot)
+            self.message.message_id += 1
+            self.bot.send_video.return_value = SimpleNamespace(message_id=101, video=SimpleNamespace(file_id='video-id'))
+            await self.service.process(Job(self.message, [URL], True), self.bot)
+        render.assert_awaited_once()
+        self.bot.send_photo.assert_not_awaited()
+        self.message.delete.assert_not_awaited()
+        self.assertEqual(self.bot.send_video.call_args.kwargs['video'], 'video-id')
+        self.assertEqual(self.store.db.execute('SELECT author_id,message FROM publications ORDER BY id').fetchall(),
+                         [(42, 99), (42, 101)])
+
+    @patch('reels_bot.bot.render_music', AsyncMock(side_effect=DownloadError('unavailable')))
+    async def test_music_button_allows_retry_after_failed_automatic_render(self):
         async def photo_download(url, directory, cookies):
             photo = Path(directory) / 'photo.jpg'
             photo.write_bytes(b'\xff\xd8\xffphoto')

@@ -19,14 +19,13 @@ from telegram.request import HTTPXRequest
 from reels_bot.core import REACTIONS, Store, extract_urls, only_links
 from reels_bot.downloader import MAX_ALBUM_ITEMS, DownloadError, download, photo_has_music, read_album, render_music
 from reels_bot.healthcheck import HealthMarker
+from reels_bot.publications import Publications, attachment, rich_files
 from reels_bot.vk_bridge import VKBridge, VKConfig, VKJob
 
 LOG = logging.getLogger('reels_bot')
 HELP = ('Кидай ссылку на Instagram, kkinstagram.com, YouTube Shorts или TikTok — пришлю видео сюда.\n'
-        'TikTok: видео и фотоальбомы с отдельной музыкой, прямые и короткие ссылки vt.tiktok.com / vm.tiktok.com.\n'
-        'Если в Instagram нет видеопотока, попробую прислать фото без музыки. Исходная ссылка останется.\n'
-        'Если найдена музыка, под фото будет кнопка «🎵 Сделать видео» (до 30 секунд).\n'
-        'Карусели пришлю альбомами; доступную музыку — отдельным аудиосообщением.\n'
+        'Фото Instagram с музыкой автоматически соберу в видео до 30 секунд. Без музыки пришлю фото.\n'
+        'Карусели Instagram и TikTok пришлю одним сообщением со слайдами, музыкой и реакциями.\n'
         'Под роликом реакции: одна на человека. Повторное нажатие снимает голос.\n\n'
         '/autodelete on - удалять сообщения, состоящие только из ссылок\n'
         '/autodelete off - сохранять исходные сообщения (по умолчанию)\n'
@@ -113,9 +112,11 @@ class MusicJob:
 
 
 class ReelsBot:
-    def __init__(self, store, allowed_chats=(), cookies=None, health=None):
+    def __init__(self, store, allowed_chats=(), cookies=None, health=None, vidik_chats=()):
         self.store = store
         self.allowed_chats = set(allowed_chats)
+        groups = {c for c in vidik_chats if c < 0 and (not self.allowed_chats or c in self.allowed_chats)}
+        self.publications = Publications(store.db if groups else None, groups)
         self.cookies = cookies
         self.health = health
         self.queue = asyncio.Queue(maxsize=5)
@@ -289,7 +290,7 @@ class ReelsBot:
         for url in job.urls:
             previous_kind = self.store.sent_kind(chat, message.message_id, url)
             if previous_kind:
-                has_photo |= previous_kind in ('photo', 'album')
+                has_photo |= previous_kind in ('photo', 'album', 'rich', 'music')
                 continue
             cached = self.store.cached_media(chat, url)
             if job.rich:
@@ -311,6 +312,10 @@ class ReelsBot:
                 cached = None
             sent = None
             music = self.store.cached_music(chat, url) if cached and cached[1] == 'photo' else False
+            if music or not cached and self.store.cached_media(chat, url + '#music-video'):
+                if await self.auto_music(bot, message, url, author):
+                    has_photo = True
+                    continue
             if music is None:
                 cached, music = None, False
             if cached:
@@ -332,6 +337,9 @@ class ReelsBot:
                         continue
                     kind = 'photo' if media.suffix in ('.jpg', '.png') else 'video'
                     music = kind == 'photo' and photo_has_music(media)
+                    if music and await self.auto_music(bot, message, url, author):
+                        has_photo = True
+                        continue
                     with media.open('rb') as stream:
                         # Passing a plain file handle makes PTB read the entire file into RAM.
                         upload = InputFile(stream, filename=media.name, read_file_handle=False)
@@ -348,6 +356,7 @@ class ReelsBot:
             if music:
                 self.store.register_music(chat, sent.message_id, url, author)
             self.store.mark_sent(chat, message.message_id, url, kind)
+            self.publications.save(message, sent.message_id, url, author, [attachment(sent, kind)])
             has_photo |= kind == 'photo'
         # Recheck setting: an admin can disable deletion while a job is running.
         # A photo/cover is not a replacement for a post with music or a carousel.
@@ -362,7 +371,7 @@ class ReelsBot:
         try:
             if data:
                 try:
-                    mid = await self.send_rich(bot, message, author, data, cached=True)
+                    await self.send_rich(bot, message, url, author, data, cached=True)
                 except BadRequest as exc:
                     if not any(term in str(exc).lower() for term in ('file identifier', 'file_id', 'file reference')):
                         raise
@@ -373,22 +382,20 @@ class ReelsBot:
                     if path.name != 'album.json':
                         raise DownloadError('Для /rich нужен альбом из двух или более вложений. '
                                             'Для одного фото или видео пришли ссылку без команды.')
-                    mid = await self.send_rich(bot, message, author, read_album(path))
+                    await self.send_rich(bot, message, url, author, read_album(path))
         except (BadRequest, EndPointNotFound):
             raise DownloadError('Telegram отклонил экспериментальный пост. '
                                 'Для обычного альбома пришли ссылку без /rich.') from None
         except NetworkError:
             raise DownloadError('Не удалось подтвердить отправку /rich. Проверь чат перед повтором.') from None
-        self.store.register(message.chat_id, mid)
         self.store.mark_sent(message.chat_id, message.message_id, url, 'rich')
 
-    @staticmethod
-    async def send_rich(bot, message, author, data, *, cached=False):
+    async def send_rich(self, bot, message, url, author, data, *, cached=False):
         # PTB 22.8 supports new Bot API endpoints via do_api_request. Nested
         # media need explicit attach:// references to top-level multipart fields.
         params = {'chat_id': message.chat_id, 'reply_markup': keyboard()}
         # A regular reply may carry the parent message ID even outside forums.
-        if message.is_topic_message and message.message_thread_id:
+        if getattr(message, 'is_topic_message', False) and message.message_thread_id:
             params['message_thread_id'] = message.message_thread_id
         with ExitStack() as stack:
             def block(kind, name, value):
@@ -414,11 +421,37 @@ class ReelsBot:
         mid = result.get('message_id') if isinstance(result, dict) else None
         if type(mid) is not int or mid <= 0:
             raise DownloadError('Telegram не подтвердил отправку /rich. Проверь чат перед повтором.')
-        return mid
+        self.store.register(message.chat_id, mid)
+        try:
+            files = rich_files(result)
+        except (KeyError, TypeError, AttributeError):
+            # The post was already delivered. Never resend for a metadata error.
+            files = []
+        expected = [item['kind'] if cached else item[1] for item in data['items']]
+        if data['audio']:
+            expected.append('audio')
+        if [f['kind'] for f in files] != expected or not all(f['file_id'] for f in files):
+            files = [*data['items']] if cached else []
+            if cached and data['audio']:
+                files.append({'kind': 'audio', 'file_id': data['audio']})
+        self.publications.save(message, mid, url, author, files)
+        if files and data['audio_status'] != 'failed':
+            slides = files[:len(data['items'])]
+            audio = files[-1]['file_id'] if data['audio'] else None
+            self.store.cache_media(message.chat_id, url, json.dumps({'items': slides, 'audio': audio}), 'album')
 
     async def send_album(self, bot, message, url, author, manifest=None, cached=None):
         chat, source = message.chat_id, message.message_id
         data = cached or read_album(manifest)
+        # Resume interrupted legacy batches without duplicating their first slides.
+        if not self.store.album_part(chat, source, url, 0):
+            try:
+                await self.send_rich(bot, message, url, author, data, cached=bool(cached))
+                return
+            except (BadRequest, EndPointNotFound) as exc:
+                if cached and any(s in str(exc).lower() for s in ('file identifier', 'file_id', 'file reference')):
+                    raise
+                LOG.warning('Rich message rejected, using regular album')
         items = data['items']
         files, anchor, offset = [], None, 0
         while offset < len(items):
@@ -453,9 +486,7 @@ class ReelsBot:
                 first, saved = sent[0].message_id, []
                 for result, item in zip(sent, items[offset:offset + count]):
                     kind = item['kind'] if cached else item[1]
-                    sizes, video = getattr(result, 'photo', ()), getattr(result, 'video', None)
-                    file_id = (sizes[-1].file_id if sizes else None) if kind == 'photo' else (video.file_id if video else None)
-                    saved.append({'kind': kind, 'file_id': file_id})
+                    saved.append(attachment(result, kind))
                 self.store.mark_album_part(chat, source, url, offset, first, saved)
             anchor = first if anchor is None else anchor
             files.extend(saved)
@@ -477,8 +508,7 @@ class ReelsBot:
                         reply_parameters=ReplyParameters(anchor, allow_sending_without_reply=True),
                         read_timeout=90, write_timeout=90)
                 audio_id = sent.audio.file_id if getattr(sent, 'audio', None) else None
-                self.store.mark_album_part(chat, source, url, -1, sent.message_id,
-                                           [{'file_id': audio_id}])
+                self.store.mark_album_part(chat, source, url, -1, sent.message_id, [attachment(sent, 'audio')])
                 audio_status = 'ready'
             except TelegramError as exc:
                 LOG.warning('Album audio send failed: %s', type(exc).__name__)
@@ -495,6 +525,9 @@ class ReelsBot:
                 reply_parameters=ReplyParameters(anchor, allow_sending_without_reply=True))
             self.store.register(chat, summary.message_id)
             self.store.mark_album_part(chat, source, url, -2, summary.message_id)
+        mid = self.store.album_part(chat, source, url, -2)[0]
+        audio_files = self.store.album_part(chat, source, url, -1)[1] if audio_id else []
+        self.publications.save(message, mid, url, author, files + audio_files)
         cacheable_audio = audio_status == 'none' or audio_status == 'ready' and bool(audio_id)
         if cacheable_audio and len(files) == len(items) and all(item['file_id'] for item in files):
             self.store.cache_media(chat, url, json.dumps({'items': files, 'audio': audio_id}), 'album')
@@ -545,24 +578,7 @@ class ReelsBot:
         action = self.store.music_action(chat, source)
         if not action or action[2] is not None:
             return
-        cache_key = job.url + '#music-video'
-        cached = self.store.cached_media(chat, cache_key)
-        sent = None
-        if cached:
-            try:
-                sent = await self.send_media(bot, message, cached[0], 'video', job.author, music_video=True)
-            except BadRequest as exc:
-                if not any(term in str(exc).lower() for term in ('file identifier', 'file_id', 'file reference')):
-                    raise
-                self.store.forget_cached_media(chat, cache_key)
-        if sent is None:
-            with TemporaryDirectory(prefix='reels-music-') as tmp:
-                video = await render_music(job.url, tmp, self.cookies)
-                with video.open('rb') as stream:
-                    upload = InputFile(stream, filename='photo-music.mp4', read_file_handle=False)
-                    sent = await self.send_media(bot, message, upload, 'video', job.author, music_video=True)
-            if getattr(sent, 'video', None):
-                self.store.cache_media(chat, cache_key, sent.video.file_id, 'video')
+        sent = await self.music_video(bot, message, job.url, job.author)
         self.store.finish_music(chat, source, sent.message_id)
         # Keep photo votes intact, and prevent a concurrent vote from restoring the button.
         async with self.reaction_lock:
@@ -571,6 +587,38 @@ class ReelsBot:
                     reply_markup=keyboard(self.store.counts(chat, source)))
             except TelegramError:
                 LOG.warning('Could not remove completed music button')
+
+    async def auto_music(self, bot, message, url, author):
+        try:
+            sent = await self.music_video(bot, message, url, author)
+        except DownloadError:
+            return False
+        self.store.register(message.chat_id, sent.message_id)
+        self.store.mark_sent(message.chat_id, message.message_id, url, 'music')
+        self.publications.save(message, sent.message_id, url, author, [attachment(sent, 'video')])
+        return True
+
+    async def music_video(self, bot, message, url, author):
+        chat = message.chat_id
+        cache_key = url + '#music-video'
+        cached = self.store.cached_media(chat, cache_key)
+        sent = None
+        if cached:
+            try:
+                sent = await self.send_media(bot, message, cached[0], 'video', author, music_video=True)
+            except BadRequest as exc:
+                if not any(term in str(exc).lower() for term in ('file identifier', 'file_id', 'file reference')):
+                    raise
+                self.store.forget_cached_media(chat, cache_key)
+        if sent is None:
+            with TemporaryDirectory(prefix='reels-music-') as tmp:
+                video = await render_music(url, tmp, self.cookies)
+                with video.open('rb') as stream:
+                    upload = InputFile(stream, filename='photo-music.mp4', read_file_handle=False)
+                    sent = await self.send_media(bot, message, upload, 'video', author, music_video=True)
+            if getattr(sent, 'video', None):
+                self.store.cache_media(chat, cache_key, sent.video.file_id, 'video')
+        return sent
 
     async def worker(self, app):
         while True:
@@ -613,6 +661,7 @@ class ReelsBot:
                                             query.from_user.id, int(query.data.split(':')[1]))
             if counts is None:
                 return
+            self.publications.participant(query.message.chat.id, query.from_user)
             try:
                 action = self.store.music_action(query.message.chat.id, query.message.message_id)
                 await query.edit_message_reply_markup(reply_markup=keyboard(counts, music=bool(action and action[2] is None)))
@@ -663,7 +712,13 @@ def main():
         allowed = [int(value.strip()) for value in os.getenv('ALLOWED_CHAT_IDS', '').split(',') if value.strip()]
     except ValueError:
         raise SystemExit('ALLOWED_CHAT_IDS должен содержать номера чатов через запятую.') from None
-    service = ReelsBot(Store(os.getenv('DATABASE_PATH', 'data/bot.sqlite3')), allowed, cookies, health)
+    try:
+        vidik = [int(v) for v in os.getenv('VIDIK_CHAT_IDS', '').split(',') if v.strip()]
+        if any(c >= 0 or allowed and c not in allowed for c in vidik):
+            raise ValueError
+    except ValueError:
+        raise SystemExit('VIDIK_CHAT_IDS: укажи только ID разрешённых групп через запятую.') from None
+    service = ReelsBot(Store(os.getenv('DATABASE_PATH', 'data/bot.sqlite3')), allowed, cookies, health, vidik)
     try:
         vk_config = VKConfig.from_env()
     except ValueError as exc:

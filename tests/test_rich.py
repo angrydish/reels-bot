@@ -12,7 +12,7 @@ from telegram.error import BadRequest, EndPointNotFound, TimedOut
 from telegram.ext import AIORateLimiter, ExtBot
 from telegram.request import HTTPXRequest
 
-from reels_bot.bot import ReelsBot
+from reels_bot.bot import Job, ReelsBot
 from reels_bot.core import Store
 from reels_bot.downloader import DownloadError
 
@@ -38,6 +38,26 @@ class RichTests(unittest.IsolatedAsyncioTestCase):
     async def job(self):
         await self.service.rich(self.update, self.context)
         return self.service.queue.get_nowait()
+
+    async def test_default_album_timeout_does_not_fall_back_or_delete(self):
+        self.store.cache_media(-100, URL, CACHE, 'album')
+        self.bot.do_api_request.side_effect = TimedOut()
+        with self.assertRaises(TimedOut):
+            await self.service.process(Job(self.message, [URL], True), self.bot)
+        self.bot.do_api_request.assert_awaited_once()
+        self.message.delete.assert_not_awaited()
+
+    async def test_archive_only_indexes_allowed_groups_and_survives_cache_eviction(self):
+        service = ReelsBot(self.store, [-100], vidik_chats=[-100, -200])
+        for chat in (-100, -200):
+            self.message.chat_id = chat
+            self.store.cache_media(chat, URL, CACHE, 'album')
+            await service.process(Job(self.message, [URL], True), self.bot)
+            self.store.forget_cached_media(chat, URL)
+        self.assertEqual(self.store.db.execute('SELECT chat,topic,message FROM publications').fetchall(),
+                         [(-100, 7, 123)])
+        self.assertEqual(self.store.db.execute('SELECT file_id FROM attachments ORDER BY position').fetchall(),
+                         [('a',), ('b',), ('song',)])
 
     async def test_reply_uses_hidden_caption_url_and_command_id_with_cached_media(self):
         self.context.args = []

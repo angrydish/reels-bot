@@ -188,7 +188,8 @@ class AlbumHandlerTests(unittest.IsolatedAsyncioTestCase):
             from_user=SimpleNamespace(full_name='Автор'), sender_chat=None,
             delete=AsyncMock(), reply_text=AsyncMock())
         self.counter = 100
-        self.bot = SimpleNamespace(send_media_group=AsyncMock(side_effect=self.group),
+        self.bot = SimpleNamespace(do_api_request=AsyncMock(side_effect=BadRequest('unsupported rich message')),
+            send_media_group=AsyncMock(side_effect=self.group),
             send_audio=AsyncMock(return_value=SimpleNamespace(message_id=400, audio=SimpleNamespace(file_id='audio-id'))),
             send_message=AsyncMock(return_value=SimpleNamespace(message_id=500)))
 
