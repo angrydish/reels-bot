@@ -68,7 +68,7 @@ const time = (t: number) => `${Math.floor(t/60)}:${String(Math.floor(t%60)).padS
 
 function Card({post, active, preload, ready, sound, actions, progress}: {
   preload:boolean, ready():void
-  progress(p:Post, watched:boolean, seconds:number):void
+  progress(p:Post, watched:boolean):void
   post: Post, active: boolean, sound: Sound, actions: Actions
 }) {
   const media = useRef<HTMLVideoElement>(null)
@@ -76,7 +76,9 @@ function Card({post, active, preload, ready, sound, actions, progress}: {
     if (!sound.systemOnly) media.current!.volume=sound.level/100
   },[sound.level,sound.systemOnly])
   const [slide, setSlide] = useState(0)
-  const [playing, setPlaying] = useState(false)
+  const [playback,setPlayback] = useState<'loading'|'playing'|'paused'>('loading')
+  const [autoMuted,setAutoMuted] = useState(false)
+  const attempt = useRef(0)
   const [elapsed, setElapsed] = useState(0)
   const [duration, setDuration] = useState(0)
   const [dragTime,setDragTime] = useState<number|null>(null)
@@ -96,7 +98,8 @@ function Card({post, active, preload, ready, sound, actions, progress}: {
     if (e.type==='pointerup' || !media.current?.seeking) seek(seconds)
   }
   const [failed, setFailed] = useState(false)
-  const [photoReady,setPhotoReady] = useState(false)
+  const [loadedPhoto,setLoadedPhoto] = useState('')
+  const photoReady = !!loadedPhoto && loadedPhoto===post.slides[slide]
   const album = post.slides.length > 0
   const file = post.files?.[slide]
   const videoSlide = album && file?.kind === 'video'
@@ -111,27 +114,24 @@ function Card({post, active, preload, ready, sound, actions, progress}: {
   useEffect(()=>{
     if (!active || !post.files || file?.large) return
     const el = media.current!
-    let seen = false, played = 0, last = el.currentTime, position = post.seconds ?? 0
-    let saved = -1
+    let seen = false, played = 0, last = el.currentTime
+    let saved:boolean|undefined
     const entered = performance.now()
     function flush() {
-      if (saved===position) return
-      saved=position
-      report.current(latest.current,seen,position)
+      if (saved===seen) return
+      saved=seen
+      report.current(latest.current,seen)
     }
     mark.current=()=>{
       if (seen || document.hidden) return
       seen=true
-      saved=-1
       flush()
     }
     function tick() {
       const current = el.currentTime
       if (current>last && current-last<1 && !el.seeking && !document.hidden && !el.paused) {
         played+=current-last
-        position=el.duration-current<0.6 ? 0 : current
         if (played>=Math.min(3,el.duration/2)) mark.current()
-        if (seen && Math.abs(position-saved)>=5) flush()
       }
       last=current
     }
@@ -157,20 +157,43 @@ function Card({post, active, preload, ready, sound, actions, progress}: {
     return ()=>{clearTimeout(timer);document.removeEventListener('visibilitychange',restart)}
   },[active,photoReady])
   useEffect(()=>{
-    if (active && (!src || failed || file?.large)) ready()
-  },[active,src,failed,file?.large])
-  function play() {
-    void media.current?.play().catch(() => setPlaying(false))
-  }
-  useEffect(() => {
+    if (active && ((!src && photoReady) || failed || file?.large || playback==='paused')) ready()
+  },[active,src,photoReady,failed,file?.large,playback])
+  async function play() {
     const el = media.current!
+    const id = ++attempt.current
+    setPlayback('loading')
+    try {
+      await el.play()
+    } catch (error) {
+      if (id!==attempt.current) return
+      if (error instanceof DOMException && error.name==='NotAllowedError' && !el.muted) {
+        // A WebView may allow silent autoplay only. Keep the saved volume intact.
+        el.muted=true
+        setAutoMuted(true)
+        try { await el.play(); return } catch { /* Show the manual control below. */ }
+      }
+      if (id===attempt.current) setPlayback('paused')
+    }
+  }
+  useLayoutEffect(() => {
+    const el = media.current!
+    // A card ahead of the current one can retain a decoded, paused video.
+    if (active && src && el.readyState && el.currentTime) el.currentTime=0
     function sync() {
-      if (active && src && !file?.large && !document.hidden) play()
-      else el.pause()
+      ++attempt.current
+      if (active && src && !file?.large && !document.hidden) {
+        if (el.error) el.load() // Retry a failed speculative preload on activation.
+        void play()
+      } else {
+        el.pause()
+        setAutoMuted(false)
+        setPlayback('loading')
+      }
     }
     sync()
     document.addEventListener('visibilitychange', sync)
-    return () => { document.removeEventListener('visibilitychange', sync); el.pause() }
+    return () => { ++attempt.current; document.removeEventListener('visibilitychange', sync); el.pause() }
   }, [active,src,file?.large])
   useEffect(()=>{
     const el=media.current!
@@ -180,21 +203,25 @@ function Card({post, active, preload, ready, sound, actions, progress}: {
     setFailed(!!el.error)
   },[src,active])
   function toggle() {
+    if (!src || (playback==='loading' && !failed)) return
     if (failed) { setFailed(false); media.current?.load() }
-    if (media.current?.paused) play()
+    if (media.current?.paused) void play()
     else media.current?.pause()
   }
+  const volume = autoMuted ? {...sound, muted:true, change:(value:number)=>{
+    setAutoMuted(false)
+    sound.change(value)
+  }} : sound
+  const loading = src ? playback==='loading' : album && !photoReady
   return <article aria-label={post.title} style={{'--poster': poster && active ? `url("${poster}")` : 'none'} as React.CSSProperties}>
-    <video ref={media} muted={sound.muted} loop playsInline preload={warm || active ? 'auto' : 'none'}
+    <video ref={media} muted={volume.muted} loop playsInline preload={warm || active ? 'auto' : 'none'}
       src={(active || warm) && !file?.large && src || undefined}
       poster={!album && post.poster || undefined} className={album && !videoSlide ? 'soundtrack' : ''}
       onTimeUpdate={e => setElapsed(e.currentTarget.currentTime)}
-      onLoadedMetadata={e => {
-        const el=e.currentTarget
-        setDuration(el.duration)
-        if (!album && post.seconds && post.seconds<el.duration-.6) el.currentTime=post.seconds
-      }}
-      onPlaying={()=>{setPlaying(true);if(active) ready()}} onPause={() => setPlaying(false)}
+      onLoadedMetadata={e=>setDuration(e.currentTarget.duration)}
+      onPlaying={()=>{if(active){setPlayback('playing');ready()}}}
+      onWaiting={e=>{if(active && !e.currentTarget.paused) setPlayback('loading')}}
+      onPause={e=>{if(active && !document.hidden && e.currentTarget.paused) setPlayback('paused')}}
       onError={() => setFailed(true)} />
     {album && <div className="slides" style={{position:'absolute',inset:0}} onScroll={e => {
       const el = e.currentTarget
@@ -206,12 +233,15 @@ function Card({post, active, preload, ready, sound, actions, progress}: {
     }}>
       {post.slides.map((src,i) => <button key={src} onClick={toggle} aria-label={`Слайд ${i+1}, воспроизведение`}>
         {post.files?.[i].kind !== 'video' && (!post.files || active && Math.abs(i-slide)<=1) &&
-          <img src={src} alt={`Слайд ${i+1}`} onLoad={()=>setPhotoReady(true)} onError={()=>setFailed(true)}/>}
+          <img src={src} alt={`Слайд ${i+1}`} ref={el=>{
+            if (i===slide && el?.complete && el.naturalWidth && !photoReady) setLoadedPhoto(src)
+          }} onLoad={()=>{if(i===slide) setLoadedPhoto(src)}} onError={()=>{if(i===slide) setFailed(true)}}/>}
       </button>)}
     </div>}
-    {!album && <button className="surface" onClick={toggle} aria-label={playing ? 'Пауза' : 'Смотреть'} />}
+    {!album && <button className="surface" onClick={toggle} aria-label={playback==='playing' ? 'Пауза' : 'Смотреть'} />}
     {post.link && (failed || file?.large) ? <a className="play" href={post.link}>Открыть оригинал</a> :
-    src && (!playing || failed) && <button className="play" onClick={toggle} aria-label="Воспроизвести">
+    active && loading && !failed ? <span className="play buffering" role="status" aria-label="Загрузка медиа"/> :
+    src && (playback==='paused' || failed) && <button className="play" onClick={toggle} aria-label="Воспроизвести">
       {failed ? 'Повторить' : <Play fill="white" size={32}/>}
     </button>}
     {album && <div className="dots">{post.slides.map((s,i) =>
@@ -243,7 +273,7 @@ function Card({post, active, preload, ready, sound, actions, progress}: {
         }}
         onPointerMove={scrub} onPointerUp={scrub} onLostPointerCapture={()=>setDragTime(null)}/>
       <small>{time(position)}</small>
-      <Volume sound={sound}/>
+      <Volume sound={volume}/>
     </footer>}
   </article>
 }

@@ -7,7 +7,7 @@ type FileInfo = {src: string, kind: string, large: boolean}
 export type Post = {
   id: number, chat: Chat, author: string, title: string, votes: number[],
   src: string, slides: string[], poster: string, link?: string, files?: FileInfo[],
-  vote?: number, saved?: boolean, authorId?: number, watched?: boolean, seconds?: number
+  vote?: number, saved?: boolean, authorId?: number, watched?: boolean
 }
 type Page = {posts: Post[], chats: Chat[], more: boolean, unseen:number, cursor:string}
 type Leaders = [string, number][]
@@ -67,15 +67,15 @@ export function useTimeline(user: User | null, chat: string, tab: number, mode: 
   const offset = useRef(0)
   const scope = `chat=${chat || 0}&days=${tab===1 || tab===3 ? days : 0}`
   const sort = tab===2 ? 'saved' : tab===1 ? 'best' : tab===3 ? 'history' : mode
-  function progress(p:Post, watched:boolean, seconds:number) {
+  function progress(p:Post, watched:boolean) {
     if (!user) return
     const active = generation.current
     const pending = writes.current
     const send = async () => {
       try {
-        const {first} = await api<{first:boolean}>(`/api/posts/${p.id}/progress?watched=${watched}&seconds=${seconds.toFixed(2)}`, 'POST')
+        const {first} = await api<{first:boolean}>(`/api/posts/${p.id}/progress?watched=${watched}`, 'POST')
         if (active===generation.current) {
-          update(p.id,{seconds,...(watched ? {watched:true} : {})})
+          if (watched) update(p.id,{watched:true})
           if (first) setUnseen(n=>Math.max(0,n-1))
         }
       } catch { /* Playback stays available during a temporary connection loss. */ }

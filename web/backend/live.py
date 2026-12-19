@@ -306,17 +306,16 @@ def configure(app, *, telegram=None, database=None):
         return summary(db, chats, user['id'], days)
 
     @app.post('/api/posts/{pid}/progress')
-    async def progress(watched: bool, seconds: float, post=Depends(publication), user=Depends(identity)):
-        if not 0 <= seconds <= 86400:
-            raise HTTPException(400)
+    async def progress(watched: bool, post=Depends(publication), user=Depends(identity)):
         now = time.time_ns() // 1000
         with db:
             previous = db.execute('SELECT watched FROM playback WHERE user=? AND publication=?',
                                   (user['id'], post['id'])).fetchone()
-            db.execute('''INSERT INTO playback VALUES (?,?,?,?,?)
+            # Keep the legacy NOT NULL column compatible with older databases.
+            db.execute('''INSERT INTO playback VALUES (?,?,?,?,0)
                 ON CONFLICT(user,publication) DO UPDATE SET touched=excluded.touched,
                 watched=coalesce(excluded.watched,playback.watched), seconds=excluded.seconds''',
-                (user['id'], post['id'], now, now if watched else None, seconds))
+                (user['id'], post['id'], now, now if watched else None))
         return {'first': watched and not (previous and previous[0] is not None)}
 
     @app.get('/api/posts/{pid}/voters')
