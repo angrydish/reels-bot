@@ -96,6 +96,29 @@ class DeployTests(unittest.TestCase):
             return runner(command, **kwargs)
         return Updater(self.root, run=docker, clock=lambda: self.now, sleep=self.deployer(runner).sleep)
 
+    def test_install_release_from_fresh_checkout(self):
+        root = self.root / 'checkout'
+        (root / 'deploy').mkdir(parents=True)
+        (root / 'deploy/compose.prod.yaml').write_text('services: {}\n')
+        (root / '.env').write_text('BOT_TOKEN=example\n')
+        runner = FakeDocker(existing=False)
+        def commands(command, **kwargs):
+            if command[-3:] == ['config', '--format', 'json']:
+                self.assertIn(str(root / 'deploy/compose.prod.yaml'), command)
+                return SimpleNamespace(stdout=json.dumps({'services': {
+                    'bot': {'environment': {'BOT_TOKEN': 'example'}}}}))
+            return runner(command, **kwargs)
+        self.root = root
+        updater = self.updater(commands)
+        updater.bootstrap()
+        updater.rollout(lambda: updater.prepare_version('1.2.1', IMAGE))
+        self.assertEqual(runner.image, IMAGE)
+        self.assertIsNone(json.loads((root / '.deployment/current.json').read_text())['previous_image'])
+        self.assertEqual((root / '.env').stat().st_mode & 0o777, 0o600)
+        with patch.object(updater, 'docker', return_value='/another/installation'):
+            with self.assertRaisesRegex(DeploymentError, 'Another reels-bot'):
+                updater.check_project()
+
     def test_manual_update_from_local_image_retry_then_offline_rollback(self):
         runner = FakeDocker()
         updater = self.updater(runner)
@@ -254,7 +277,7 @@ class DeployTests(unittest.TestCase):
         runner = FakeDocker(existing=False, healthy=False)
         with self.assertRaises(DeploymentError):
             self.deployer(runner).deploy(IMAGE, 'angrydish', TOKEN)
-        self.assertEqual(runner.calls[-1][0][-2:], ['stop', 'bot'])
+        self.assertEqual(runner.calls[-1][0][-4:], ['rm', '--stop', '--force', 'bot'])
         self.assertTrue((self.root / 'data' / 'bot.sqlite3').exists())
 
     def test_new_image_without_healthcheck_is_rejected_before_stop(self):

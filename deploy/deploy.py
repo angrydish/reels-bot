@@ -67,6 +67,9 @@ def deployment_lock(root):
 class Deployer:
     def __init__(self, root=ROOT, *, run=subprocess.run, clock=time.monotonic, sleep=time.sleep):
         self.root = Path(root)
+        self.compose_file = self.root / 'compose.prod.yaml'
+        if not self.compose_file.exists() and not self.compose_file.is_symlink():
+            self.compose_file = self.root / 'deploy' / 'compose.prod.yaml'
         self.run = run
         self.clock = clock
         self.sleep = sleep
@@ -98,14 +101,14 @@ class Deployer:
     def compose(self, image, *args):
         self.env['BOT_IMAGE'] = image
         return self.docker('compose', '--project-directory', str(self.root), '--project-name', 'reels-bot',
-                           '--file', str(self.root / 'compose.prod.yaml'), *args, timeout=90)
+                           '--file', str(self.compose_file), *args, timeout=90)
 
     def preflight(self, *, pulling=True):
         if self.root.is_symlink() or not self.root.is_dir():
             raise DeploymentError('Deployment directory must already exist and not be a symlink')
         if self.root.stat().st_uid != os.geteuid() or self.root.stat().st_mode & 0o022:
             raise DeploymentError('Deployment directory must be owned by the operator and not writable by others')
-        for name in ('.env', 'compose.prod.yaml'):
+        for name in ('.env', self.compose_file.relative_to(self.root)):
             path = self.root / name
             if path.is_symlink() or not path.is_file():
                 raise DeploymentError(f'Missing regular file: {name}')
@@ -317,7 +320,11 @@ class Deployer:
                             self.miniapp.start(self.miniapp.current)
                         log('Previous image restored')
                     else:
-                        self.compose(image, 'stop', 'bot')
+                        # A stopped container would be mistaken for an installed
+                        # release on the next attempt with the same version.
+                        self.compose(image, 'rm', '--stop', '--force', 'bot')
+                        if self.miniapp:
+                            self.miniapp.start(self.miniapp.current)
                         log('First deployment failed; failed bot stopped, data left intact')
                 except (Exception, KeyboardInterrupt):
                     raise DeploymentError('Deployment AND image rollback failed; operator action required') from None

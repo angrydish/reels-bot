@@ -15,6 +15,10 @@ runs:
         trap 'rm -f .env' EXIT
         BOT_IMAGE=reels-bot:ci docker compose --project-directory . --env-file .env.example \
           -f deploy/compose.prod.yaml config --no-env-resolution --quiet
+        test "$(docker compose config --services)" = bot
+        services=$(VIDIK_ENABLED=true DUCKDNS_NAME=sample VIDIK_CHAT_IDS=-101 \
+          docker compose config --services | sort | paste -sd,)
+        test "$services" = bot,caddy,web
     - name: Offline tests (1 CPU, 384 MiB, read-only)
       shell: bash
       env:

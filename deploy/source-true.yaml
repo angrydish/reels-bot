@@ -1,0 +1,24 @@
+services:
+  bot:
+    command: ["python", "-m", "reels_bot.source_start"]
+    user: "0:${VIDIK_DATA_GID:-65533}"
+    volumes:
+      - web_token:/shared
+  web:
+    profiles: !reset []
+    image: ${COMPOSE_PROJECT_NAME}-web:source
+    build: ./web
+    secrets: !reset []
+    volumes:
+      - web_token:/run/secrets:ro
+    depends_on:
+      bot:
+        condition: service_healthy
+  caddy:
+    profiles: !reset []
+    image: ${COMPOSE_PROJECT_NAME}-caddy:source
+    build: ./caddy
+    environment:
+      DUCKDNS_NAME: ${DUCKDNS_NAME:?Set DUCKDNS_NAME in .env}
+volumes:
+  web_token:

@@ -27,7 +27,7 @@ Telegram-бот для личных чатов и групп. Отправь с�
 
 ## Быстрый запуск
 
-Понадобятся Git, Docker с Compose и токен от [@BotFather](https://t.me/BotFather). Чтобы получить токен, отправь ему `/newbot`. Домен и входящий порт не нужны.
+Понадобятся Git, Docker с Compose 2.24.4+ и токен от [@BotFather](https://t.me/BotFather). Чтобы получить токен, отправь ему `/newbot`. Для обычного бота домен и входящий порт не нужны.
 
 **1. Скачай проект и создай файл настроек.**
 
@@ -35,18 +35,28 @@ Telegram-бот для личных чатов и групп. Отправь с�
 git clone https://github.com/angrydish/reels-bot.git
 cd reels-bot
 cp .env.example .env
+chmod 600 .env
 ```
 
 **2. Открой `.env` в редакторе** и замени `PUT_TOKEN_HERE` в строке `BOT_TOKEN` на токен бота. Для первого запуска других настроек не требуется.
 
-**3. Запусти бота.**
+Для [Mini App](docs/MINIAPP.md#как-включить) также задай `VIDIK_ENABLED=true`, `VIDIK_CHAT_IDS`, `DUCKDNS_NAME` и сохрани токен DuckDNS в `secrets/duckdns` с правами `600`. При `VIDIK_ENABLED=false` запускается только бот.
+
+**3. Выбери один способ запуска в этом каталоге.** Из исходников:
 
 ```bash
 docker compose up -d --build
 docker compose ps
 ```
 
-Открой личный чат с ботом, отправь `/start`, затем ссылку на доступный ролик. Если бот не отвечает, проверь `docker compose logs --tail=50 bot`.
+Или из [готовых образов GHCR](docs/DEPLOYMENT.md#установка-из-клона) после публикации версии:
+
+```bash
+./update.sh 2.6.0
+./update.sh status
+```
+
+Открой личный чат с ботом, отправь `/start`, затем ссылку на доступный ролик. Для сборки из исходников логи доступны через `docker compose logs --tail=50 bot`.
 
 ### Как подключить группу
 
