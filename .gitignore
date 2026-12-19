@@ -14,3 +14,4 @@ backups/
 .deploy.lock
 tmp/
 dist/
+node_modules/

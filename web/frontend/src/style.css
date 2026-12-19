@@ -1,0 +1,55 @@
+:root { font: 16px system-ui, sans-serif; color-scheme: dark; --accent: #c4fa68; }
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; scrollbar-width: none; }
+body { background: radial-gradient(ellipse at top, #292341, #0b0b10) !important; overflow: hidden; }
+button { display: flex; align-items: center; justify-content: center; background: none; border: 0; color: inherit; font: inherit; cursor: pointer; padding: 0; }
+button:active { opacity: .78; }
+main { max-width: 500px; height: 100vh; height: var(--tg-viewport-stable-height, 100dvh); margin: auto; display: flex; flex-direction: column; background: #101114; }
+.viewport { flex: 1; position: relative; min-height: 0; overflow: hidden; }
+.feed, article, .slides, .slides button, .surface, video, .slides img { height: 100%; width: 100%; }
+.feed { overflow-y: auto; scroll-snap-type: y mandatory; overscroll-behavior: contain; }
+article, .slides button { scroll-snap-align: start; scroll-snap-stop: always; position: relative; }
+video, .slides img { object-fit: cover; display: block; }
+.slides { display: flex; overflow-x: auto; scroll-snap-type: x mandatory; }
+.slides button { flex: 0 0 100%; min-width: 0; }
+.soundtrack { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.surface, article::after { position: absolute; inset: 0; }
+article::after { content: ''; pointer-events: none; background: linear-gradient(#090811bb, transparent 22%, transparent 52%, #07070df5); }
+article :is(aside, section, footer, .play, .dots), header { position: absolute; z-index: 1; }
+header, footer, nav, strong, small { display: flex; align-items: center; }
+header { inset: max(8px, env(safe-area-inset-top)) 14px auto; justify-content: center; gap: 20px; font-size: 15px; font-weight: 650; }
+header button { height: 44px; opacity: .68; position: relative; }
+header button[aria-pressed=true] { opacity: 1; }
+header button[aria-pressed=true]::after { content:''; position:absolute; bottom:0; width:20px; height:3px; border-radius:4px; background:var(--accent); }
+header button:last-child, header em { position: absolute; }
+header button:last-child { right: 0; width: 44px; opacity: 1; }
+em { left: 0; display: inline-block; font: 750 10px system-ui; letter-spacing: 1px; text-transform: uppercase; color: var(--accent); border: 1px solid #c4fa6866; border-radius: 20px; padding: 4px 8px; }
+aside { right: 10px; bottom: 76px; display: grid; gap: min(1.7vh, 12px); }
+aside button { flex-direction: column; font-size: 13px; font-weight: 700; text-shadow: 0 1px 5px #000; min-height: 44px; }
+aside span { display: grid; place-items: center; background: #11121a60; border: 1px solid #ffffff24; border-radius: 50%; width: 44px; height: 44px; font-size: 23px; margin-bottom: 3px; }
+aside [aria-pressed=true] span { border-color: var(--accent); background: #293320; }
+aside [aria-pressed=true], nav [aria-pressed=true] { color: var(--accent); }
+.play { top: 50%; left: 50%; transform: translate(-50%,-50%); background: #0007; padding: 16px; border-radius: 48px; }
+.dots { bottom: 26%; left: 50%; transform: translateX(-50%); display: flex; gap: 6px; pointer-events: none; }
+.dots i { width: 7px; height: 7px; border-radius: 8px; background: #ffffff70; }
+.dots .current { background: white; width: 16px; }
+section { bottom: 58px; left: 18px; right: 70px; text-shadow: 0 1px 5px #000; pointer-events: none; }
+strong { gap: 9px; font-size: 17px; }
+b { display: grid; place-items: center; border-radius: 50%; width: 32px; height: 32px; color: #242328; background: var(--accent); text-shadow: none; }
+p { line-height: 1.4; font-size: 15px; margin: 8px 0; }
+small { font-size: 12px; color: #fffd; gap: 6px; }
+footer { bottom: 4px; left: 5px; right: 5px; gap: 6px; font-variant-numeric: tabular-nums; }
+footer button { width: 44px; height: 44px; }
+footer svg { width: 20px; }
+input { accent-color: var(--accent); flex: 1; min-width: 0; height: 32px; }
+nav { border-top: 1px solid #ffffff12; padding-bottom: max(4px, env(safe-area-inset-bottom)); }
+nav button { width: 25%; height: 60px; flex-direction: column; color: #9c9ba5; font-size: 11px; gap: 4px; }
+.page { padding: 32px 18px; height: 100%; overflow: auto; }
+.page button { width: 100%; background: #202127; gap: 14px; padding: 14px; margin-bottom: 12px; border-radius: 16px; justify-content: flex-start; text-align: left; }
+.page img { width: 64px; height: 96px; object-fit: cover; border-radius: 9px; }
+.page b { flex-shrink: 0; }
+.page p { color: #c4c4ca; }
+@media (max-height: 580px) {
+  aside { gap: 2px; bottom: 54px; }
+  aside span { width: 34px; height: 34px; font-size: 18px; }
+  .dots { bottom: 40%; }
+}

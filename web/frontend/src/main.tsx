@@ -1,0 +1,164 @@
+import React, { useEffect, useRef, useState } from 'react'
+import { createRoot } from 'react-dom/client'
+import { Bookmark, Clapperboard, CircleUserRound, Dices, Music2, Pause, Play, Trophy, Volume2, VolumeX } from 'lucide-react'
+import './style.css'
+import { Reaction } from './Reaction'
+
+type MiniApp = {
+  ready(): void
+  expand(): void
+  isVersionAtLeast(version: string): boolean
+  disableVerticalSwipes(): void
+}
+const telegram = (window as Window & { Telegram?: {WebApp: MiniApp} }).Telegram?.WebApp
+telegram?.ready()
+telegram?.expand()
+if (telegram?.isVersionAtLeast('7.7')) telegram.disableVerticalSwipes()
+
+const posts = [
+  {id: 0, author: 'Саша', title: 'Когда в пятницу закрыл последний таск', src: '/ride.mp4',
+    poster: '/ride.jpg', slides: [] as string[], votes: [18, 5, 6, 1]},
+  {id: 1, author: 'Лера', title: 'Режим «Не беспокоить»', src: '/night.m4a',
+    poster: '/cat0.jpg', slides: ['/cat0.jpg', '/cat1.jpg'], votes: [9, 32, 7, 0]},
+]
+const reactions = ['🔥', '😂', '❤️', '💩']
+const tabs = ['Лента', 'Рейтинг', 'Избранное', 'Профиль']
+const icons = [Clapperboard, Trophy, Bookmark, CircleUserRound]
+type Post = typeof posts[number]
+type Actions = {saved: boolean, vote: number, save(): void, react(i: number): void}
+const time = (t: number) => `0:${String(Math.floor(t)).padStart(2, '0')}`
+
+function Card({post, active, muted, toggleSound, actions}: {
+  post: Post, active: boolean, muted: boolean, toggleSound(): void, actions: Actions
+}) {
+  const media = useRef<HTMLVideoElement>(null)
+  const [slide, setSlide] = useState(0)
+  const [playing, setPlaying] = useState(false)
+  const [elapsed, setElapsed] = useState(0)
+  const [duration, setDuration] = useState(0)
+  const [failed, setFailed] = useState(false)
+  const album = post.slides.length > 0
+  function play() {
+    void media.current?.play().catch(() => setPlaying(false))
+  }
+  useEffect(() => {
+    const el = media.current!
+    function sync() {
+      if (active && !document.hidden) play()
+      else el.pause()
+    }
+    sync()
+    document.addEventListener('visibilitychange', sync)
+    return () => { document.removeEventListener('visibilitychange', sync); el.pause() }
+  }, [active])
+  function toggle() {
+    if (failed) { setFailed(false); media.current?.load() }
+    if (media.current?.paused) play()
+    else media.current?.pause()
+  }
+  return <article aria-label={post.title}>
+    <video ref={media} muted={muted} loop playsInline preload="none" src={post.src}
+      poster={post.poster} className={album ? 'soundtrack' : ''}
+      onTimeUpdate={e => setElapsed(e.currentTarget.currentTime)}
+      onLoadedMetadata={e => setDuration(e.currentTarget.duration)}
+      onPlaying={() => setPlaying(true)} onPause={() => setPlaying(false)}
+      onError={() => setFailed(true)} />
+    {album && <div className="slides" onScroll={e => {
+      const el = e.currentTarget
+      setSlide(Math.round(el.scrollLeft / el.clientWidth))
+    }}>
+      {post.slides.map((src,i) => <button key={src} onClick={toggle} aria-label={`Слайд ${i+1}, воспроизведение`}>
+        <img src={src} alt={i ? 'В чат скинули новый мем' : 'Уже засыпаю…'} />
+      </button>)}
+    </div>}
+    {!album && <button className="surface" onClick={toggle} aria-label={playing ? 'Пауза' : 'Смотреть'} />}
+    {(!playing || failed) && <button className="play" onClick={toggle} aria-label="Воспроизвести">
+      {failed ? 'Повторить' : <Play fill="white" size={32}/>}
+    </button>}
+    {album && <div className="dots">{post.slides.map((s,i) =>
+      <i key={s} className={slide === i ? 'current' : ''}/>)}</div>}
+    <aside>
+      {reactions.map((emoji,i) => {
+        const count = post.votes[i]+Number(actions.vote === i)
+        return <button key={emoji} aria-pressed={actions.vote === i} aria-label={`${emoji} ${count}`}
+          onClick={() => actions.react(i)}><span><Reaction index={i}/></span>{count}</button>
+      })}
+      <button onClick={actions.save} aria-pressed={actions.saved} aria-label="Сохранить">
+        <Bookmark fill={actions.saved ? 'currentColor' : 'none'}/>
+      </button>
+    </aside>
+    <section>
+      <strong><b>{post.author[0]}</b>{post.author}</strong>
+      <p>{post.title}</p>
+      <small><Music2 size={14}/> Ночной маршрут · Видик</small>
+    </section>
+    <footer>
+      <button onClick={toggle} aria-label={playing ? 'Остановить' : 'Запустить'}>{playing ? <Pause/> : <Play/>}</button>
+      <input type="range" min="0" max={duration || 1} step=".01" value={elapsed}
+        aria-label="Перемотка" onChange={e => { if (duration) media.current!.currentTime = Number(e.target.value) }}/>
+      <small>{time(elapsed)}</small>
+      <button aria-label="Звук" aria-pressed={!muted} onClick={() => {
+        media.current!.muted = !muted
+        toggleSound()
+        if (!muted || playing) return
+        play()
+      }}>{muted ? <VolumeX/> : <Volume2/>}</button>
+    </footer>
+  </article>
+}
+
+function App() {
+  const [tab, setTab] = useState(0)
+  const [best, setBest] = useState(false)
+  const [index, setIndex] = useState(0)
+  const [muted, setMuted] = useState(true)
+  const [votes, setVotes] = useState(posts.map(() => -1))
+  const [saved, setSaved] = useState(posts.map(() => false))
+  const feed = useRef<HTMLDivElement>(null)
+  const score = (p: Post) => p.votes.reduce((a,b) => a+b) + Number(votes[p.id] !== -1)
+  const ranked = [...posts].sort((a,b) => score(b)-score(a))
+  const order = best ? ranked : posts
+  function open(i: number) {
+    setTab(0)
+    setIndex(i)
+    requestAnimationFrame(() => {
+      if (feed.current) feed.current.scrollTop = feed.current.clientHeight * i
+    })
+  }
+  return <main>
+    <div className="viewport">
+      {tab === 0 ? <>
+        <div className="feed" ref={feed} onScroll={e => {
+          const el = e.currentTarget
+          setIndex(Math.round(el.scrollTop / el.clientHeight))
+        }}>
+          {order.map(post => <Card key={post.id} post={post} active={order[index] === post}
+            muted={muted} toggleSound={() => setMuted(!muted)} actions={{
+              saved: saved[post.id], vote: votes[post.id],
+              save: () => setSaved(saved.map((v,i) => i === post.id ? !v : v)),
+              react: n => setVotes(votes.map((v,i) => i === post.id ? (v === n ? -1 : n) : v)),
+            }}/>)}
+        </div>
+        <header><em>Демо</em>
+          {['Новые','Лучшие'].map((title,i) => <button key={title} aria-pressed={best === !!i}
+            onClick={() => {setBest(!!i); open(0)}}>{title}</button>)}
+          <button aria-label="Случайный пост" onClick={() => open((index+1+Math.floor(Math.random()*(order.length-1)))%order.length)}><Dices/></button>
+        </header>
+      </> : <div className="page">
+        <em>Демо</em><h1>{tabs[tab]}</h1>
+        {tab === 3 && <><h2>Гость</h2><p>Мои реакции: {votes.filter(v=>v!==-1).length} · Сохранено: {saved.filter(Boolean).length}</p>
+          <p>Это пробная лента. Голоса и закладки действуют до перезагрузки страницы.</p></>}
+        {tab === 2 && !saved.some(Boolean) && <p>Нажми на закладку в ленте, чтобы добавить сюда первый мем.</p>}
+        {tab !== 3 && ranked.filter(p => tab === 1 || saved[p.id]).map((p,i) =>
+          <button key={p.id} onClick={() => open(order.indexOf(p))}>
+            {tab === 1 && <b>{i+1}</b>}<img src={p.poster} alt=""/>
+            <div><strong>{p.author}</strong><p>{p.title}</p><small>{score(p)} голосов</small></div>
+          </button>)}
+      </div>}
+    </div>
+    <nav>{icons.map((Icon,i) => <button key={i} aria-pressed={tab===i}
+      onClick={() => i === 0 ? open(0) : setTab(i)}><Icon size={22}/>{tabs[i]}</button>)}</nav>
+  </main>
+}
+
+createRoot(document.getElementById('root')!).render(<App/>)
