@@ -9,11 +9,11 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 
-from core import (TIKTOK_HOSTS, TIKTOK_SHORT_HOSTS, TIKTOK_SHARE_PATTERN, TIKTOK_PHOTO_PATTERN,
-                  TIKTOK_VIDEO_PATTERN, normalize_url)
-from downloader import (MAX_BYTES, MAX_ALBUM_BYTES, MAX_ALBUM_ITEMS, MAX_AUDIO_BYTES,
-                        MAX_PHOTO_BYTES, TIKTOK_FORMAT, failure_reason)
-from download_limits import DownloadLimitExceeded, limit_worker_files, limited_ytdlp
+from reels_bot.core import (TIKTOK_HOSTS, TIKTOK_SHORT_HOSTS, TIKTOK_SHARE_PATTERN, TIKTOK_PHOTO_PATTERN,
+                            TIKTOK_VIDEO_PATTERN, normalize_url)
+from reels_bot.downloader import (MAX_BYTES, MAX_ALBUM_BYTES, MAX_ALBUM_ITEMS, MAX_AUDIO_BYTES,
+                                  MAX_PHOTO_BYTES, TIKTOK_FORMAT, failure_reason)
+from reels_bot.download_limits import DownloadLimitExceeded, limit_worker_files, limited_ytdlp
 
 MAX_REDIRECTS = 5
 

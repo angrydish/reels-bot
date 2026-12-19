@@ -2,7 +2,7 @@
 import errno
 import sys
 
-from download_limits import DownloadLimitExceeded, limit_worker_files, limited_ytdlp
+from reels_bot.download_limits import DownloadLimitExceeded, limit_worker_files, limited_ytdlp
 
 
 def main():

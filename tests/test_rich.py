@@ -12,9 +12,9 @@ from telegram.error import BadRequest, EndPointNotFound, TimedOut
 from telegram.ext import AIORateLimiter, ExtBot
 from telegram.request import HTTPXRequest
 
-from bot import ReelsBot
-from core import Store
-from downloader import DownloadError
+from reels_bot.bot import ReelsBot
+from reels_bot.core import Store
+from reels_bot.downloader import DownloadError
 
 URL = 'https://vt.tiktok.com/ZSpNGABeo/'
 IG = 'https://www.instagram.com/p/Example/'
@@ -49,7 +49,7 @@ class RichTests(unittest.IsolatedAsyncioTestCase):
         self.store.cache_media(-100, IG, CACHE, 'album')
         job = await self.job()
         self.assertFalse(job.delete_original)
-        with patch('bot.download', AsyncMock()) as download:
+        with patch('reels_bot.bot.download', AsyncMock()) as download:
             await self.service.process(job, self.bot)
         download.assert_not_awaited()
         params = self.bot.do_api_request.call_args.kwargs['api_kwargs']
@@ -78,7 +78,7 @@ class RichTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.service.queue.empty())
 
     async def test_single_video_does_not_trigger_normal_send_or_deletion(self):
-        with patch('bot.download', AsyncMock(return_value=Path('video.mp4'))):
+        with patch('reels_bot.bot.download', AsyncMock(return_value=Path('video.mp4'))):
             with self.assertRaisesRegex(DownloadError, 'нужен альбом'):
                 await self.service.process(await self.job(), self.bot)
         self.message.delete.assert_not_awaited()
@@ -135,7 +135,7 @@ class RichTests(unittest.IsolatedAsyncioTestCase):
 
         request = HTTPXRequest(httpx_kwargs={'transport': httpx.MockTransport(transport)})
         async with ExtBot('123:test', request=request, rate_limiter=AIORateLimiter()) as bot:
-            with patch('bot.download', download):
+            with patch('reels_bot.bot.download', download):
                 await self.service.process(await self.job(), bot)
         self.assertEqual(calls, ['sendRichMessage'])
         self.assertEqual(self.store.toggle_vote(-100, 123, 55, 1), [0, 1, 0, 0])
@@ -149,8 +149,8 @@ class RichTests(unittest.IsolatedAsyncioTestCase):
             for path in files:
                 path.write_bytes(b'photo')
             data = {'items': [(path, 'photo') for path in files], 'audio': None, 'audio_status': 'none'}
-            with patch('bot.download', AsyncMock(return_value=Path('album.json'))), \
-                 patch('bot.read_album', return_value=data):
+            with patch('reels_bot.bot.download', AsyncMock(return_value=Path('album.json'))), \
+                 patch('reels_bot.bot.read_album', return_value=data):
                 await self.service.process(await self.job(), self.bot)
         params = self.bot.do_api_request.call_args.kwargs['api_kwargs']
         self.assertEqual([b['type'] for b in params['rich_message']['blocks']], ['paragraph', 'slideshow'])

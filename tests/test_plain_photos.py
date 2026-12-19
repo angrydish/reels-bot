@@ -9,9 +9,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from downloader import DownloadError, download, failure_message, normalize_photo, read_album
-from instagram_worker import (PhotoError, fetch, instagram_extractor, normalize_product,
-                              photo_candidates, public_photo_info, save_photo)
+from reels_bot.downloader import DownloadError, download, failure_message, normalize_photo, read_album
+from reels_bot.workers.instagram import (PhotoError, fetch, instagram_extractor, normalize_product,
+                                         photo_candidates, public_photo_info, save_photo)
 
 URL = 'https://www.instagram.com/p/DesUalIsjTK/'
 IMAGE = 'https://scontent.cdninstagram.com/plain.jpg?signature=private'
@@ -165,7 +165,7 @@ class PlainPhotoTests(unittest.TestCase):
 
     def test_candidate_requests_are_bounded_and_partial_files_removed(self):
         ydl = SimpleNamespace(urlopen=MagicMock(side_effect=lambda request: response(JPEG * 3)))
-        with patch('instagram_worker.MAX_PHOTO_BYTES', 10):
+        with patch('reels_bot.workers.instagram.MAX_PHOTO_BYTES', 10):
             with self.assertRaisesRegex(PhotoError, 'PHOTO_TOO_LARGE'):
                 save_photo(ydl, {'thumbnails': [{'url': IMAGE + f'&index={i}'} for i in range(12)]}, self.directory)
         self.assertEqual(ydl.urlopen.call_count, 3)
@@ -251,7 +251,7 @@ class PublicPhotoFallbackTests(unittest.TestCase):
 
 class PhotoNormalizationTests(unittest.IsolatedAsyncioTestCase):
     async def test_jpeg_and_png_do_not_start_ffmpeg(self):
-        with patch('downloader.run_process', AsyncMock()) as run:
+        with patch('reels_bot.downloader.run_process', AsyncMock()) as run:
             self.assertEqual(await normalize_photo(Path('photo.jpg')), Path('photo.jpg'))
             self.assertEqual(await normalize_photo(Path('photo.png')), Path('photo.png'))
         run.assert_not_awaited()
@@ -268,7 +268,7 @@ class PhotoNormalizationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(events, ['extractor exited'])
                 events.append('convert')
                 return photo.with_suffix('.jpg')
-            with patch('downloader.run_process', extract), patch('downloader.normalize_photo', normalize):
+            with patch('reels_bot.downloader.run_process', extract), patch('reels_bot.downloader.normalize_photo', normalize):
                 self.assertEqual(await download(URL, tmp), path.with_suffix('.jpg'))
             self.assertEqual(events, ['extractor exited', 'convert'])
 
@@ -284,7 +284,7 @@ class PhotoNormalizationTests(unittest.IsolatedAsyncioTestCase):
                 path.with_suffix('.jpg').write_bytes(JPEG)
                 path.unlink()
                 return path.with_suffix('.jpg')
-            with patch('downloader.run_process', AsyncMock(return_value=0)), patch('downloader.normalize_photo', normalize):
+            with patch('reels_bot.downloader.run_process', AsyncMock(return_value=0)), patch('reels_bot.downloader.normalize_photo', normalize):
                 self.assertEqual(await download(URL, tmp), manifest)
             self.assertEqual([p.suffix for p, _ in read_album(manifest)['items']], ['.jpg', '.jpg'])
 
@@ -292,7 +292,7 @@ class PhotoNormalizationTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'photo.webp'
             path.write_bytes(b'webp')
-            with patch('downloader.run_process', AsyncMock(return_value=1)):
+            with patch('reels_bot.downloader.run_process', AsyncMock(return_value=1)):
                 with self.assertLogs('reels_bot.download', level='WARNING'):
                     with self.assertRaisesRegex(DownloadError, 'формате JPEG'):
                         await normalize_photo(path)
@@ -316,7 +316,7 @@ class RealImageNormalizationTests(unittest.IsolatedAsyncioTestCase):
                 if args[0] == sys.executable:
                     return SimpleNamespace(returncode=0, wait=AsyncMock(return_value=0))
                 return await original_create(*args, **kwargs)
-            with patch('downloader.asyncio.create_subprocess_exec', create):
+            with patch('reels_bot.downloader.asyncio.create_subprocess_exec', create):
                 result = await download(URL, root)
             self.assertEqual(result, path.with_suffix('.jpg'))
             self.assertTrue(result.read_bytes().startswith(b'\xff\xd8\xff'))

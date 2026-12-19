@@ -8,10 +8,10 @@ from itertools import islice
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from core import normalize_url
-from download_limits import DownloadLimitExceeded, limit_worker_files, limited_ytdlp
-from downloader import (MAX_ALBUM_BYTES, MAX_ALBUM_ITEMS, MAX_AUDIO_BYTES, MAX_BYTES,
-                        MAX_PHOTO_BYTES, failure_reason)
+from reels_bot.core import normalize_url
+from reels_bot.download_limits import DownloadLimitExceeded, limit_worker_files, limited_ytdlp
+from reels_bot.downloader import (MAX_ALBUM_BYTES, MAX_ALBUM_ITEMS, MAX_AUDIO_BYTES, MAX_BYTES,
+                                  MAX_PHOTO_BYTES, failure_reason)
 
 
 class PhotoError(Exception):

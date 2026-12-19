@@ -212,8 +212,8 @@ def bundle(version, sha, image, pr, *, root=ROOT, destination=None):
     # An allowlist, not a checkout archive: never package .env, cookies, SQLite or credentials.
     files = {'deploy/compose.prod.yaml': 'deploy/compose.prod.yaml', 'deploy/deploy.py': 'deploy/deploy.py',
              'deploy/update.py': 'deploy/update.py', 'update.sh': 'update.sh',
-             '.env.example': '.env.example', 'DEPLOYMENT.md': 'DEPLOYMENT.md',
-             'CONTRIBUTING.md': 'CONTRIBUTING.md', 'CHANGELOG.md': 'CHANGELOG.md',
+             '.env.example': '.env.example', 'DEPLOYMENT.md': 'docs/DEPLOYMENT.md',
+             'CONTRIBUTING.md': 'docs/CONTRIBUTING.md', 'CHANGELOG.md': 'CHANGELOG.md',
              'VERSION': 'VERSION', 'release.json': None}
     with archive.open('wb') as raw, gzip.GzipFile(filename='', fileobj=raw, mode='wb', mtime=0) as compressed:
         with tarfile.open(fileobj=compressed, mode='w') as tar:
@@ -237,7 +237,7 @@ def bundle(version, sha, image, pr, *, root=ROOT, destination=None):
              '- **release.json** — точная связь версии, commit и digest образа.\n'
              '- **reels-bot-v' + version + '-deploy.tar.gz** — production Compose, entrypoint и инструкция; без секретов.\n'
              '- **SHA256SUMS** — контрольные суммы файлов (`sha256sum -c SHA256SUMS`).\n\n'
-             f'## 🚀 Развёртывание\n\n[Инструкция]({WEB}/blob/v{version}/DEPLOYMENT.md)\n\n'
+             f'## 🚀 Развёртывание\n\n[Инструкция]({WEB}/blob/v{version}/docs/DEPLOYMENT.md)\n\n'
              f'```bash\n./update.sh {version} {image}\n```\n\n'
              'VPS получает этот же образ **по digest**, без повторной сборки. При неудачном запуске возвращается предыдущий образ; база автоматически не откатывается.\n')
     (destination / 'notes.md').write_text(notes)

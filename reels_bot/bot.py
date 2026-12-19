@@ -16,10 +16,10 @@ from telegram.ext import (AIORateLimiter, Application, CallbackQueryHandler,
                           CommandHandler, MessageHandler, filters)
 from telegram.request import HTTPXRequest
 
-from core import REACTIONS, Store, extract_urls, only_links
-from downloader import MAX_ALBUM_ITEMS, DownloadError, download, photo_has_music, read_album, render_music
-from healthcheck import HealthMarker
-from vk_bridge import VKBridge, VKConfig, VKJob
+from reels_bot.core import REACTIONS, Store, extract_urls, only_links
+from reels_bot.downloader import MAX_ALBUM_ITEMS, DownloadError, download, photo_has_music, read_album, render_music
+from reels_bot.healthcheck import HealthMarker
+from reels_bot.vk_bridge import VKBridge, VKConfig, VKJob
 
 LOG = logging.getLogger('reels_bot')
 HELP = ('Кидай ссылку на Instagram, kkinstagram.com, YouTube Shorts или TikTok — пришлю видео сюда.\n'
@@ -691,9 +691,3 @@ def main():
     app.add_error_handler(on_error)
     app.run_polling(allowed_updates=['message', 'callback_query'], drop_pending_updates=False,
                     bootstrap_retries=3)
-
-
-if __name__ == '__main__':
-    logging.basicConfig(level=logging.WARNING, format='%(asctime)s %(levelname)s %(name)s %(message)s')
-    LOG.setLevel(logging.INFO)
-    main()

@@ -11,7 +11,7 @@ feat/* или fix/* → push → CI → pull request → обязательны�
                                               ↓
                     vX.Y.Z → private GHCR :vX.Y.Z → GitHub Release
                                               ↓
-                    production по digest → healthcheck / откат
+                    ручной ./update.sh → healthcheck / откат
 ```
 
 **В `main` напрямую не пушим**, в том числе администратор. На сервере код не редактируем и образы не собираем. Автоматического merge нет: слияние — отдельное осознанное действие после зелёных проверок.

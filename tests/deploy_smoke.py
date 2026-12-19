@@ -28,7 +28,7 @@ def main(image):
         (root / '.env').write_text('SMOKE_ONLY=true\n')
         (root / '.env').chmod(0o600)
         (root / 'data' / 'sentinel').write_text('preserve user data')
-        loop = ('import os,time\nfrom healthcheck import HealthMarker\n'
+        loop = ('import os,time\nfrom reels_bot.healthcheck import HealthMarker\n'
                 'marker=HealthMarker();marker.clear()\n'
                 'if os.environ.get("SMOKE_FAIL")=="1": raise SystemExit(2)\n'
                 'while True:\n marker.mark()\n time.sleep(1)\n')

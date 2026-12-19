@@ -12,10 +12,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from telegram.error import BadRequest, TelegramError
 
-from bot import Job, ReelsBot, album_cache
-from core import Store
-from downloader import DownloadError, download, prepare_album_audio, read_album
-from instagram_worker import PhotoError, fetch
+from reels_bot.bot import Job, ReelsBot, album_cache
+from reels_bot.core import Store
+from reels_bot.downloader import DownloadError, download, prepare_album_audio, read_album
+from reels_bot.workers.instagram import PhotoError, fetch
 
 URL = 'https://www.instagram.com/p/album/'
 IMAGE = 'https://scontent.cdninstagram.com/photo.jpg'
@@ -76,7 +76,7 @@ class AlbumExtractionTests(unittest.TestCase):
 
     def test_audio_failure_does_not_break_photo_album(self):
         ydl = self.ydl(music=True)
-        with patch('instagram_worker.save_audio', side_effect=OSError('private url must not leak')):
+        with patch('reels_bot.workers.instagram.save_audio', side_effect=OSError('private url must not leak')):
             fetch(ydl, URL, self.directory)
         data = read_album(self.directory / 'album.json')
         self.assertEqual(len(data['items']), 2)
@@ -106,7 +106,7 @@ class AlbumExtractionTests(unittest.TestCase):
 
     def test_combined_size_is_limited(self):
         ydl = self.ydl()
-        with patch('instagram_worker.MAX_ALBUM_BYTES', 12):
+        with patch('reels_bot.workers.instagram.MAX_ALBUM_BYTES', 12):
             with self.assertRaisesRegex(PhotoError, 'ALBUM_TOO_LARGE'):
                 fetch(ydl, URL, self.directory)
         self.assertFalse((self.directory / 'album.json').exists())
@@ -142,14 +142,14 @@ class AlbumDownloadTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = album_fixture(tmp)
             process = SimpleNamespace(returncode=0, wait=AsyncMock(return_value=0))
-            with patch('downloader.asyncio.create_subprocess_exec', AsyncMock(return_value=process)):
+            with patch('reels_bot.downloader.asyncio.create_subprocess_exec', AsyncMock(return_value=process)):
                 self.assertEqual(await download(URL, tmp), path)
 
     async def test_audio_conversion_failure_keeps_the_album(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = album_fixture(tmp, audio_status='pending')
-            with patch('downloader.run_process', AsyncMock(return_value=0)), \
-                 patch('downloader.prepare_album_audio', AsyncMock(side_effect=DownloadError('no audio'))):
+            with patch('reels_bot.downloader.run_process', AsyncMock(return_value=0)), \
+                 patch('reels_bot.downloader.prepare_album_audio', AsyncMock(side_effect=DownloadError('no audio'))):
                 with self.assertLogs('reels_bot.download', level='WARNING'):
                     self.assertEqual(await download(URL, tmp), path)
             self.assertEqual(read_album(path)['audio_status'], 'failed')
@@ -165,7 +165,7 @@ class AlbumDownloadTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(events, ['extractor finished'])
                 (Path(directory) / 'album-audio.m4a').write_bytes(b'audio')
                 events.append('audio converted')
-            with patch('downloader.run_process', run), patch('downloader.prepare_album_audio', prepare):
+            with patch('reels_bot.downloader.run_process', run), patch('reels_bot.downloader.prepare_album_audio', prepare):
                 self.assertEqual(await download(URL, tmp), path)
             self.assertEqual(events, ['extractor finished', 'audio converted'])
             self.assertEqual(read_album(path)['audio_status'], 'ready')
@@ -173,8 +173,8 @@ class AlbumDownloadTests(unittest.IsolatedAsyncioTestCase):
     async def test_audio_cancellation_is_not_swallowed(self):
         with tempfile.TemporaryDirectory() as tmp:
             album_fixture(tmp, audio_status='pending')
-            with patch('downloader.run_process', AsyncMock(return_value=0)), \
-                 patch('downloader.prepare_album_audio', AsyncMock(side_effect=asyncio.CancelledError)):
+            with patch('reels_bot.downloader.run_process', AsyncMock(return_value=0)), \
+                 patch('reels_bot.downloader.prepare_album_audio', AsyncMock(side_effect=asyncio.CancelledError)):
                 with self.assertRaises(asyncio.CancelledError):
                     await download(URL, tmp)
 
@@ -211,7 +211,7 @@ class AlbumHandlerTests(unittest.IsolatedAsyncioTestCase):
     async def run_album(self, count=2, audio_status='none', kinds=None, url=URL):
         async def fake_download(url, directory, cookies):
             return album_fixture(directory, count, audio_status, kinds)
-        with patch('bot.download', fake_download):
+        with patch('reels_bot.bot.download', fake_download):
             await self.service.process(Job(self.message, [url], True), self.bot)
 
     async def test_album_has_all_photos_thread_author_and_one_reaction_summary(self):
@@ -264,7 +264,7 @@ class AlbumHandlerTests(unittest.IsolatedAsyncioTestCase):
     async def test_cached_album_and_audio_do_not_download_again(self):
         await self.run_album(audio_status='ready')
         self.message.message_id = 8
-        with patch('bot.download', AsyncMock()) as downloader:
+        with patch('reels_bot.bot.download', AsyncMock()) as downloader:
             await self.service.process(Job(self.message, [URL], True), self.bot)
         downloader.assert_not_awaited()
         self.assertTrue(all(isinstance(media.media, str) for media in self.bot.send_media_group.call_args.kwargs['media']))
@@ -334,7 +334,7 @@ class AlbumHandlerTests(unittest.IsolatedAsyncioTestCase):
         cache = {'items': [{'kind': 'photo', 'file_id': 'one'}, {'kind': 'photo', 'file_id': 'two'}]}
         self.store.cache_media(-100, URL, json.dumps(cache), 'album')
         self.bot.send_media_group.side_effect = BadRequest('Not enough rights')
-        with patch('bot.download', AsyncMock()) as downloader:
+        with patch('reels_bot.bot.download', AsyncMock()) as downloader:
             with self.assertRaises(BadRequest):
                 await self.service.process(Job(self.message, [URL], True), self.bot)
         downloader.assert_not_awaited()

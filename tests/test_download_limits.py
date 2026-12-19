@@ -12,9 +12,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from download_limits import (CHUNK_BYTES, MAX_LOG_BYTES, MAX_MEDIA_BYTES, BoundedResponse,
-                             DownloadLimitExceeded, TransferBudget, limited_ytdlp)
-from downloader import DownloadError, check_workspace, download, failure_message, failure_reason, run_process
+from reels_bot.download_limits import (CHUNK_BYTES, MAX_LOG_BYTES, MAX_MEDIA_BYTES, BoundedResponse,
+                                       DownloadLimitExceeded, TransferBudget, limited_ytdlp)
+from reels_bot.downloader import DownloadError, check_workspace, download, failure_message, failure_reason, run_process
 
 
 class StreamBudgetTests(unittest.TestCase):
@@ -200,7 +200,7 @@ class KernelFileLimitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / 'child-output'
             child = 'import pathlib,sys; pathlib.Path(sys.argv[1]).write_bytes(bytes(1048576))'
-            code = ('import subprocess,sys\nimport download_limits as limits\n'
+            code = ('import subprocess,sys\nimport reels_bot.download_limits as limits\n'
                     'limits.MAX_MEDIA_BYTES=131072\nlimits.limit_worker_files()\n'
                     f'result=subprocess.run([sys.executable,"-c",{child!r},sys.argv[1]],capture_output=True)\n'
                     'raise SystemExit(0 if result.returncode else 1)\n')
@@ -225,10 +225,10 @@ class WorkspaceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'payload').write_bytes(b'x' * 100)
-            with patch('downloader.MAX_WORKSPACE_BYTES', 50):
+            with patch('reels_bot.downloader.MAX_WORKSPACE_BYTES', 50):
                 with self.assertRaisesRegex(DownloadLimitExceeded, 'WORKSPACE_LIMIT'):
                     check_workspace(root)
-            with patch('downloader.MAX_WORKSPACE_ENTRIES', 0):
+            with patch('reels_bot.downloader.MAX_WORKSPACE_ENTRIES', 0):
                 with self.assertRaises(DownloadLimitExceeded):
                     check_workspace(root)
             (root / 'symlink').symlink_to('/etc')
@@ -250,7 +250,7 @@ class ProcessBudgetTests(unittest.IsolatedAsyncioTestCase):
                     started.set()
                     return process
 
-                with patch('downloader.asyncio.create_subprocess_exec', create):
+                with patch('reels_bot.downloader.asyncio.create_subprocess_exec', create):
                     task = asyncio.create_task(run_process(
                         [sys.executable, '-c', 'import time;time.sleep(30)'], Path(tmp) / 'log',
                         10 if cancel else 0.15, 'Test'))
@@ -269,15 +269,15 @@ class ProcessBudgetTests(unittest.IsolatedAsyncioTestCase):
                      'pathlib.Path(sys.argv[1]).write_bytes(bytes(2097152));time.sleep(30)')
             code = ('import subprocess,sys\n'
                     f'subprocess.Popen([sys.executable,"-c",{child!r},sys.argv[1]])')
-            with patch('downloader.MAX_WORKSPACE_BYTES', 1024 * 1024):
+            with patch('reels_bot.downloader.MAX_WORKSPACE_BYTES', 1024 * 1024):
                 with self.assertRaisesRegex(DownloadError, 'временные файлы'):
                     await asyncio.wait_for(run_process(
                         [sys.executable, '-c', code, str(root / 'payload')], root / 'log', 5, 'Test'), 3)
 
     async def test_low_disk_rejects_before_launching_any_worker(self):
         with tempfile.TemporaryDirectory() as tmp, \
-             patch('downloader.shutil.disk_usage', return_value=SimpleNamespace(free=0)), \
-             patch('downloader.asyncio.create_subprocess_exec', AsyncMock()) as create:
+             patch('reels_bot.downloader.shutil.disk_usage', return_value=SimpleNamespace(free=0)), \
+             patch('reels_bot.downloader.asyncio.create_subprocess_exec', AsyncMock()) as create:
             with self.assertRaisesRegex(DownloadError, 'недостаточно свободного места'):
                 await download('https://vt.tiktok.com/ZSp1brdRy/', tmp)
             create.assert_not_awaited()
@@ -302,8 +302,8 @@ class ProcessBudgetTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             code = 'import pathlib,sys,time\np=pathlib.Path(sys.argv[1]);p.write_bytes(bytes(2097152));time.sleep(30)'
-            with patch('downloader.MAX_WORKSPACE_BYTES', 1024 * 1024), \
-                 patch('downloader.asyncio.create_subprocess_exec', create):
+            with patch('reels_bot.downloader.MAX_WORKSPACE_BYTES', 1024 * 1024), \
+                 patch('reels_bot.downloader.asyncio.create_subprocess_exec', create):
                 with self.assertRaisesRegex(DownloadError, 'временные файлы'):
                     await run_process([sys.executable, '-c', code, str(root / 'payload')], root / 'log', 5, 'Test')
             self.assertIsNotNone(processes[0].returncode)
@@ -326,7 +326,7 @@ class ProcessBudgetTests(unittest.IsolatedAsyncioTestCase):
             if calls > 2:
                 raise DownloadLimitExceeded('LOW_DISK_SPACE')
 
-        with tempfile.TemporaryDirectory() as tmp, patch('downloader.check_workspace', check):
+        with tempfile.TemporaryDirectory() as tmp, patch('reels_bot.downloader.check_workspace', check):
             with self.assertRaisesRegex(DownloadError, 'недостаточно свободного места'):
                 await run_process([sys.executable, '-c', 'import time;time.sleep(30)'], Path(tmp) / 'log', 5, 'Test')
 
@@ -337,7 +337,7 @@ class ProcessBudgetTests(unittest.IsolatedAsyncioTestCase):
                     'child=subprocess.Popen([sys.executable,"-c","import time;time.sleep(30)"])\n'
                     '(root/"pid").write_text(str(child.pid))\n'
                     '(root/"payload").write_bytes(bytes(2097152))\ntime.sleep(30)')
-            with patch('downloader.MAX_WORKSPACE_BYTES', 1024 * 1024):
+            with patch('reels_bot.downloader.MAX_WORKSPACE_BYTES', 1024 * 1024):
                 with self.assertRaises(DownloadError):
                     await run_process([sys.executable, '-c', code, str(root)], root / 'log', 5, 'Test')
             pid = int((root / 'pid').read_text())
@@ -352,7 +352,7 @@ class ProcessBudgetTests(unittest.IsolatedAsyncioTestCase):
             cookie.write_bytes(bytes(1024 * 1024 + 1))
             job = root / 'job'
             job.mkdir()
-            with patch('downloader.asyncio.create_subprocess_exec', AsyncMock()) as create:
+            with patch('reels_bot.downloader.asyncio.create_subprocess_exec', AsyncMock()) as create:
                 with self.assertRaises(DownloadError):
                     await download('https://instagram.com/reel/test/', job, cookies=cookie)
                 create.assert_not_awaited()

@@ -7,8 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from downloader import DownloadError, download, failure_message, failure_reason, read_tail
-from instagram_worker import PhotoError, fetch, image_url, main, save_photo
+from reels_bot.downloader import DownloadError, download, failure_message, failure_reason, read_tail
+from reels_bot.workers.instagram import PhotoError, fetch, image_url, main, save_photo
 
 URL = 'https://www.instagram.com/p/DfIAJ0tCJcF/'
 IMAGE = 'https://scontent.example.cdninstagram.com/photo.jpg?signature=private'
@@ -69,7 +69,7 @@ class PhotoTests(unittest.TestCase):
                        {'thumbnail': IMAGE}, self.directory)
 
     def test_streaming_limit_also_applies_without_content_length(self):
-        with patch('instagram_worker.MAX_PHOTO_BYTES', 8):
+        with patch('reels_bot.workers.instagram.MAX_PHOTO_BYTES', 8):
             with self.assertRaisesRegex(PhotoError, 'PHOTO_TOO_LARGE'):
                 save_photo(self.ydl(), {'thumbnail': IMAGE}, self.directory)
 
@@ -202,10 +202,10 @@ class InstagramDownloaderTests(unittest.IsolatedAsyncioTestCase):
             photo = Path(tmp) / 'photo.jpg'
             photo.write_bytes(JPEG)
             process = SimpleNamespace(returncode=0, wait=AsyncMock(return_value=0))
-            with patch('downloader.asyncio.create_subprocess_exec', AsyncMock(return_value=process)) as create:
+            with patch('reels_bot.downloader.asyncio.create_subprocess_exec', AsyncMock(return_value=process)) as create:
                 result = await download(URL, tmp)
             self.assertEqual(result, photo)
-            self.assertTrue(create.call_args.args[1].endswith('instagram_worker.py'))
+            self.assertEqual(tuple(create.call_args.args[1:3]), ('-m', 'reels_bot.workers.instagram'))
             self.assertEqual(create.call_args.kwargs['env']['NODE_OPTIONS'], '--max-old-space-size=128')
 
     async def test_cookies_are_private_copy_and_original_is_unchanged(self):
@@ -216,7 +216,7 @@ class InstagramDownloaderTests(unittest.IsolatedAsyncioTestCase):
             target.mkdir()
             (target / 'video.mp4').write_bytes(b'mp4')
             process = SimpleNamespace(returncode=0, wait=AsyncMock(return_value=0))
-            with patch('downloader.asyncio.create_subprocess_exec', AsyncMock(return_value=process)) as create:
+            with patch('reels_bot.downloader.asyncio.create_subprocess_exec', AsyncMock(return_value=process)) as create:
                 await download(URL, target, cookies=original)
             self.assertIn('--cookies', create.call_args.args)
             cookie_copy = target / 'cookies.txt'
@@ -232,7 +232,7 @@ class InstagramDownloaderTests(unittest.IsolatedAsyncioTestCase):
                 stderr.feed_data(b'ERROR: No video formats found! sessionid=secret-cookie https://private.invalid/token')
                 stderr.feed_eof()
                 return SimpleNamespace(returncode=1, wait=AsyncMock(return_value=1), stderr=stderr)
-            with patch('downloader.asyncio.create_subprocess_exec', create):
+            with patch('reels_bot.downloader.asyncio.create_subprocess_exec', create):
                 with self.assertLogs('reels_bot.download', level='WARNING') as logs:
                     with self.assertRaises(DownloadError):
                         await download(URL, tmp)
@@ -249,8 +249,8 @@ class InstagramDownloaderTests(unittest.IsolatedAsyncioTestCase):
             async def cancel(awaitable, timeout):
                 await awaitable
                 raise asyncio.CancelledError
-            with patch('downloader.asyncio.create_subprocess_exec', AsyncMock(return_value=process)), \
-                 patch('downloader.asyncio.wait_for', cancel), patch('downloader.os.killpg') as kill:
+            with patch('reels_bot.downloader.asyncio.create_subprocess_exec', AsyncMock(return_value=process)), \
+                 patch('reels_bot.downloader.asyncio.wait_for', cancel), patch('reels_bot.downloader.os.killpg') as kill:
                 with self.assertRaises(asyncio.CancelledError):
                     await download(URL, tmp)
                 kill.assert_called_once()

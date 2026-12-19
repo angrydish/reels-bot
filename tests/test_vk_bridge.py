@@ -10,12 +10,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 from telegram.error import NetworkError
 
-from bot import ReelsBot
-from core import Store
-from downloader import DownloadError
-from vk_bridge import (BridgeStore, VKBridge, VKClient, VKConfig, VKError,
-                       download_vk, safe_server, video_urls)
-from vk_worker import fetch, normalize_vk, options
+from reels_bot.bot import ReelsBot
+from reels_bot.core import Store
+from reels_bot.downloader import DownloadError
+from reels_bot.vk_bridge import (BridgeStore, VKBridge, VKClient, VKConfig, VKError,
+                                 download_vk, safe_server, video_urls)
+from reels_bot.workers.vk import fetch, normalize_vk, options
 
 URL = 'https://vk.com/video-123_456'
 
@@ -93,7 +93,7 @@ class VKStoreTests(unittest.TestCase):
         self.bridge = BridgeStore(self.store.db)
 
     def test_codes_are_hashed_expire_and_can_only_be_used_once(self):
-        with patch('vk_bridge.time.time', return_value=100):
+        with patch('reels_bot.vk_bridge.time.time', return_value=100):
             code = self.bridge.code(-100, 7)
             stored = self.store.db.execute('SELECT hash FROM vk_codes').fetchone()[0]
             self.assertNotEqual(code, stored)
@@ -101,7 +101,7 @@ class VKStoreTests(unittest.TestCase):
             self.assertFalse(self.bridge.bind(6, code))
             self.assertEqual(self.bridge.route(5)[:2], (-100, 7))
             expired = self.bridge.code(-100, 8)
-        with patch('vk_bridge.time.time', return_value=701):
+        with patch('reels_bot.vk_bridge.time.time', return_value=701):
             self.assertFalse(self.bridge.bind(5, expired))
         self.assertFalse(self.bridge.bind(5, '../malformed'))
 
@@ -121,7 +121,7 @@ class VKStoreTests(unittest.TestCase):
 
     def test_backlog_and_history_are_bounded_and_done_events_deduplicate(self):
         target = (-100, 0, 'nonce')
-        with patch('vk_bridge.PENDING_LIMIT', 2), patch('vk_bridge.HISTORY_LIMIT', 1):
+        with patch('reels_bot.vk_bridge.PENDING_LIMIT', 2), patch('reels_bot.vk_bridge.HISTORY_LIMIT', 1):
             self.assertTrue(self.bridge.add('one', 5, 5, URL, target))
             self.assertTrue(self.bridge.add('two', 5, 5, URL, target))
             self.assertFalse(self.bridge.add('three', 5, 5, URL, target))
@@ -223,7 +223,7 @@ class VKBridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.bridge.event(self.event())
         job = self.service.queue.get_nowait()
         self.bridge.store.unlink(-100, 7)
-        with patch('vk_bridge.download_vk', AsyncMock()) as download:
+        with patch('reels_bot.vk_bridge.download_vk', AsyncMock()) as download:
             await self.bridge.process(job, SimpleNamespace(send_video=AsyncMock()))
         download.assert_not_awaited()
 
@@ -235,7 +235,7 @@ class VKBridgeTests(unittest.IsolatedAsyncioTestCase):
             self.bridge.store.unlink(-100, 7)
             return await self.fake_download(url, tmp)
         bot = SimpleNamespace(send_video=AsyncMock())
-        with patch('vk_bridge.download_vk', download):
+        with patch('reels_bot.vk_bridge.download_vk', download):
             await self.bridge.process(job, bot)
         bot.send_video.assert_not_awaited()
 
@@ -243,7 +243,7 @@ class VKBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.target()
         await self.bridge.event(self.event())
         job = self.service.queue.get_nowait()
-        with patch('vk_bridge.download_vk', self.fake_download):
+        with patch('reels_bot.vk_bridge.download_vk', self.fake_download):
             with self.assertRaises(asyncio.CancelledError):
                 await self.bridge.process(job, SimpleNamespace(send_video=AsyncMock(side_effect=asyncio.CancelledError)))
         self.assertEqual(self.store.db.execute('SELECT status FROM vk_jobs').fetchone()[0], 'sending')
@@ -280,7 +280,7 @@ class VKBridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(upload.closed)
             paths.append(Path(upload.name))
             return SimpleNamespace(message_id=99)
-        with patch('vk_bridge.download_vk', self.fake_download):
+        with patch('reels_bot.vk_bridge.download_vk', self.fake_download):
             await self.bridge.process(job, SimpleNamespace(send_video=send))
         self.assertFalse(paths[0].exists())
         self.assertEqual(self.store.db.execute('SELECT status,result FROM vk_jobs').fetchone(), ('done', 99))
@@ -290,7 +290,7 @@ class VKBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.target()
         await self.bridge.event(self.event())
         job = self.service.queue.get_nowait()
-        with patch('vk_bridge.download_vk', self.fake_download):
+        with patch('reels_bot.vk_bridge.download_vk', self.fake_download):
             await self.bridge.process(job, SimpleNamespace(send_video=AsyncMock(side_effect=NetworkError('secret token'))))
         self.assertEqual(self.store.db.execute('SELECT status FROM vk_jobs').fetchone()[0], 'uncertain')
         self.assertNotIn('secret', self.bridge.client.notify.call_args.args[1])
@@ -299,7 +299,7 @@ class VKBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.target()
         await self.bridge.event(self.event())
         bot = SimpleNamespace(send_video=AsyncMock(return_value=SimpleNamespace(message_id=99)))
-        with patch('vk_bridge.download_vk', self.fake_download):
+        with patch('reels_bot.vk_bridge.download_vk', self.fake_download):
             worker = asyncio.create_task(self.service.worker(SimpleNamespace(bot=bot)))
             try:
                 await asyncio.wait_for(self.service.queue.join(), 3)
@@ -344,7 +344,7 @@ class VKHTTPTests(unittest.IsolatedAsyncioTestCase):
             root = Path(tmp)
             async def run(args, *rest, **kwargs):
                 if args[0] != 'ffprobe':
-                    self.assertTrue(args[1].endswith('vk_worker.py'))
+                    self.assertEqual(tuple(args[1:3]), ('-m', 'reels_bot.workers.vk'))
                     self.assertNotIn('--cookies', args)
                     (root / 'video.mp4').write_bytes(b'video')
                 else:
@@ -352,5 +352,5 @@ class VKHTTPTests(unittest.IsolatedAsyncioTestCase):
                         {'codec_type': 'video', 'codec_name': 'h264', 'width': 720, 'height': 1280},
                         {'codec_type': 'audio', 'codec_name': 'aac'}]}).encode())
                 return 0
-            with patch('vk_bridge.run_process', run):
+            with patch('reels_bot.vk_bridge.run_process', run):
                 self.assertEqual(await download_vk(URL, root), root / 'video.mp4')
