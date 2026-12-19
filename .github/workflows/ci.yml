@@ -107,7 +107,7 @@ jobs:
         run: |
           npm ci --prefix tests/browser --ignore-scripts --no-audit --no-fund
           container=$(docker run --rm -d -p 127.0.0.1::8000 --memory=192m --cpus=0.5 --pids-limit=32 \
-            --read-only "ghcr.io/angrydish/reels-bot:v$(cat VERSION)-web")
+            --read-only "ghcr.io/angrydish/reels-bot-web:v$(cat VERSION)")
           trap 'docker rm -f "$container"' EXIT
           WEB_ORIGIN="http://$(docker port "$container" 8000/tcp)"
           export WEB_ORIGIN

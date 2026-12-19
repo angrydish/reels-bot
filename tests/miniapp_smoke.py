@@ -45,8 +45,8 @@ def main(image):
         class Sandbox(Updater):
             bad = True
 
-            def pull(self, version, expected=None):
-                part = version.partition('-')[2]
+            def pull(self, version, expected=None, *, component=''):
+                part = component
                 tag = {'':tags[0], 'web':tags[3 if self.bad else 1], 'caddy':tags[2]}[part]
                 ref = image_id(tag)
                 return ref, {'Id':ref, 'Os':'linux', 'Architecture':'amd64', 'Config':{'Labels':{

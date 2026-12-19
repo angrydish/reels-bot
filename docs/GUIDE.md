@@ -109,7 +109,7 @@ ALLOWED_CHAT_IDS=-1001234567890
 Несколько номеров разделяются запятой. Пустое значение разрешает работу во всех чатах, куда добавили бота. После изменения `.env`:
 
 ```bash
-docker compose up -d --force-recreate
+docker compose up -d --force-recreate --pull never
 ```
 
 Для личного бота рекомендуется заполнить `ALLOWED_CHAT_IDS`, особенно при использовании cookies: любой участник разрешённого чата сможет запросить публикацию, доступную подключённому аккаунту Instagram. В личной переписке ID можно узнать той же командой `/status`.
@@ -219,7 +219,7 @@ Docker устанавливает зависимости из `requirements.lock
 
 ```bash
 docker compose build --no-cache
-docker compose up -d
+docker compose up -d --no-build --pull never
 ```
 
 Файл `requirements.lock.txt` фиксирует версии всех пакетов, использованных при локальной проверке. Для воспроизведения окружения можно установить зависимости из него вместо `requirements.txt`.

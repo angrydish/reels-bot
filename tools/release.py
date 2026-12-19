@@ -151,14 +151,14 @@ def registry_image(version, actor, token, open_url=urlopen, *, component=''):
     version_tuple(version)
     if component not in ('', 'web', 'caddy'):
         raise ReleaseError('Unknown component')
-    suffix = '-' + component if component else ''
+    repository = REPO + ('-' + component if component else '')
     auth = base64.b64encode((actor + ':' + token).encode()).decode()
-    query = urlencode({'service': 'ghcr.io', 'scope': 'repository:' + REPO + ':pull'})
+    query = urlencode({'service': 'ghcr.io', 'scope': 'repository:' + repository + ':pull'})
     request = Request('https://ghcr.io/token?' + query, headers={'Authorization': 'Basic ' + auth})
     try:
         with open_url(request, timeout=30) as response:
             bearer = json.loads(response.read(65536))['token']
-        request = Request('https://ghcr.io/v2/' + REPO + '/manifests/v' + version + suffix, method='HEAD',
+        request = Request('https://ghcr.io/v2/' + repository + '/manifests/v' + version, method='HEAD',
             headers={'Authorization': 'Bearer ' + bearer,
                      'Accept': ', '.join(('application/vnd.oci.image.manifest.v1+json',
                          'application/vnd.oci.image.index.v1+json', 'application/vnd.docker.distribution.manifest.v2+json',
@@ -172,7 +172,7 @@ def registry_image(version, actor, token, open_url=urlopen, *, component=''):
             raise
         if not DIGEST_RE.fullmatch(digest):
             raise ReleaseError('Registry returned an invalid digest')
-        return IMAGE + '@' + digest
+        return 'ghcr.io/' + repository + '@' + digest
     except (HTTPError, URLError, OSError, ValueError, KeyError):
         raise ReleaseError('Cannot safely check the versioned registry image') from None
 
@@ -233,7 +233,8 @@ def bundle(version, sha, image, pr, *, root=ROOT, destination=None):
     assets.append(destination / 'SHA256SUMS')
     notes = ('## ✨ Что изменилось\n\n' + current[2] + '\n\n'
              '## 🐳 Образ контейнера\n\n'
-             f'Версия: `{IMAGE}:v{version}` · платформа: `linux/amd64`\n\n'
+             f'Бот: `{IMAGE}:v{version}` · платформа: `linux/amd64`\n\n'
+             f'Web: `{IMAGE}-web:v{version}` · Caddy: `{IMAGE}-caddy:v{version}`\n\n'
              f'```text\n{image}\n```\n\n'
              f'Исходный код: [`{sha[:12]}`]({WEB}/commit/{sha}) · [Pull request #{pr}]({WEB}/pull/{pr})\n\n'
              '## 📦 Файлы релиза\n\n'

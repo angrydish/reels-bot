@@ -45,24 +45,24 @@ chmod 600 .env
 **3. Выбери один способ запуска в этом каталоге.** Из исходников:
 
 ```bash
-docker compose up -d --build
-docker compose ps
+docker compose up -d --build --pull never
 ```
 
-Или из [готовых образов GHCR](docs/DEPLOYMENT.md#установка-из-клона) после публикации версии:
+Или из [готовых образов GHCR](docs/DEPLOYMENT.md#установка-из-клона) для Linux amd64. Для приватных пакетов нужен доступ к ним и однократный `docker login ghcr.io`:
 
 ```bash
-./update.sh 2.6.0
-./update.sh status
+docker compose pull && docker compose up -d --no-build --pull never
 ```
 
-Открой личный чат с ботом, отправь `/start`, затем ссылку на доступный ролик. Для сборки из исходников логи доступны через `docker compose logs --tail=50 bot`.
+Для обновления выполни `git pull --ff-only` и повтори выбранную команду. Оба способа используют одни имена образов с тегом `latest`: последняя сборка или загрузка заменяет локальный тег. Чтобы применить настройки без смены образов, выполни `docker compose up -d --no-build --pull never`.
+
+Проверь `docker compose ps`. Открой личный чат с ботом, отправь `/start`, затем ссылку на доступный ролик. Логи: `docker compose logs --tail=50 bot`.
 
 ### Как подключить группу
 
 В [@BotFather](https://t.me/BotFather) выбери `/setprivacy` → своего бота → `Disable`. Если бот уже в группе, удали его и добавь заново. Теперь он сможет видеть обычные сообщения со ссылками.
 
-По умолчанию бот доступен во всех чатах. Чтобы ограничить доступ, вызови `/status` в нужных чатах, запиши их ID через запятую в `ALLOWED_CHAT_IDS` в `.env` и выполни `docker compose up -d --force-recreate`. Сделай это **до подключения [cookies Instagram](docs/GUIDE.md#если-instagram-требует-вход)**: участники разрешённых чатов смогут запрашивать публикации, доступные этому аккаунту.
+По умолчанию бот доступен во всех чатах. Чтобы ограничить доступ, вызови `/status` в нужных чатах, запиши их ID через запятую в `ALLOWED_CHAT_IDS` в `.env` и выполни `docker compose up -d --force-recreate --pull never`. Сделай это **до подключения [cookies Instagram](docs/GUIDE.md#если-instagram-требует-вход)**: участники разрешённых чатов смогут запрашивать публикации, доступные этому аккаунту.
 
 ## Команды
 

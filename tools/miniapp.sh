@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 version=$(cat VERSION)
-image="ghcr.io/angrydish/reels-bot:v${version}"
+repo="ghcr.io/angrydish/reels-bot"
 parts=(web caddy)
 if [[ $# != 0 ]]; then
   [[ $1 == verify && ( ${2:-} == web || ${2:-} == caddy ) ]] || exit 2
   parts=("$2")
 fi
 for part in "${parts[@]}"; do
-  tag="$image-$part"
+  tag="$repo-$part:v$version"
   if [[ $# == 0 ]]; then
     docker build --label "org.opencontainers.image.revision=${GITHUB_SHA:-local}" \
+      --label "org.opencontainers.image.source=https://github.com/angrydish/reels-bot" \
+      --label "org.opencontainers.image.version=$version" \
       --label "io.vidik.component=$part" --label "io.vidik.version=$version" -t "$tag" "$part"
   fi
   if [[ "$part" == web ]]; then
@@ -26,6 +28,6 @@ fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' EXIT
 cp .env.example "$fixture/.env"
 cp deploy/compose.prod.yaml "$fixture/"
-BOT_IMAGE="$image" DUCKDNS_NAME=sample VIDIK_WEB_IMAGE="$image-web" VIDIK_CADDY_IMAGE="$image-caddy" \
+BOT_IMAGE="$repo:v$version" DUCKDNS_NAME=sample VIDIK_WEB_IMAGE="$repo-web:v$version" VIDIK_CADDY_IMAGE="$repo-caddy:v$version" \
   VIDIK_CHAT_IDS=-100 VIDIK_ENABLED=true docker compose --project-directory "$fixture" --env-file "$fixture/.env" \
   --profile miniapp -f "$fixture/compose.prod.yaml" config --quiet

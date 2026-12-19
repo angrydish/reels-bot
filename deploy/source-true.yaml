@@ -6,7 +6,8 @@ services:
       - web_token:/shared
   web:
     profiles: !reset []
-    image: ${COMPOSE_PROJECT_NAME}-web:source
+    image: ghcr.io/angrydish/reels-bot-web:latest
+    pull_policy: missing
     build: ./web
     secrets: !reset []
     volumes:
@@ -16,7 +17,8 @@ services:
         condition: service_healthy
   caddy:
     profiles: !reset []
-    image: ${COMPOSE_PROJECT_NAME}-caddy:source
+    image: ghcr.io/angrydish/reels-bot-caddy:latest
+    pull_policy: missing
     build: ./caddy
     environment:
       DUCKDNS_NAME: ${DUCKDNS_NAME:?Set DUCKDNS_NAME in .env}

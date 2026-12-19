@@ -128,6 +128,8 @@ jobs:
           fi
           [[ "$DIGEST" =~ ^ghcr.io/angrydish/reels-bot@sha256:[0-9a-f]{64}$ ]]
           python3 deploy/package_privacy.py
+          test "$(gh api repos/angrydish/reels-bot/commits/main --jq .sha)" = "$GITHUB_SHA"
+          DOCKER_CONFIG="$REGISTRY_CONFIG" bash tools/promote.sh
           python3 tools/release.py publish --image "$DIGEST"
       - name: Remove temporary registry credentials
         if: always()

@@ -6,8 +6,13 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
-def check_private(token, *, allow_missing=False, open_url=urlopen):
-    request = Request('https://api.github.com/users/angrydish/packages/container/reels-bot',
+PACKAGES = ('reels-bot', 'reels-bot-web', 'reels-bot-caddy')
+
+
+def check_private(token, *, allow_missing=False, open_url=urlopen, package='reels-bot'):
+    if package not in PACKAGES:
+        raise ValueError('Unknown package')
+    request = Request('https://api.github.com/users/angrydish/packages/container/' + package,
         headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
                  'X-GitHub-Api-Version': '2022-11-28'})
     try:
@@ -23,7 +28,9 @@ def check_private(token, *, allow_missing=False, open_url=urlopen):
 
 if __name__ == '__main__':
     try:
-        check_private(os.environ['REGISTRY_TOKEN'], allow_missing='--allow-missing' in sys.argv[1:])
+        for package in PACKAGES:
+            check_private(os.environ['REGISTRY_TOKEN'], package=package,
+                          allow_missing='--allow-missing' in sys.argv[1:])
     except Exception as exc:
         print(str(exc) if isinstance(exc, ValueError) else 'Cannot verify GHCR package privacy')
         raise SystemExit(1)
