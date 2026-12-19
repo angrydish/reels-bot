@@ -99,7 +99,7 @@ class Deployer:
         return self.docker('compose', '--project-directory', str(self.root), '--project-name', 'reels-bot',
                            '--file', str(self.root / 'compose.prod.yaml'), *args, timeout=90)
 
-    def preflight(self):
+    def preflight(self, *, pulling=True):
         if self.root.is_symlink() or not self.root.is_dir():
             raise DeploymentError('Deployment directory must already exist and not be a symlink')
         if self.root.stat().st_uid != os.geteuid() or self.root.stat().st_mode & 0o022:
@@ -120,7 +120,7 @@ class Deployer:
             path = self.root / name
             if path.is_symlink() or path.exists() and (path.stat().st_uid != os.geteuid() or path.stat().st_mode & 0o022):
                 raise DeploymentError(f'Insecure deployment state: {name}')
-        if shutil.disk_usage(self.root).free < MIN_FREE_BYTES:
+        if pulling and shutil.disk_usage(self.root).free < MIN_FREE_BYTES:
             raise DeploymentError('At least 2 GiB free disk space required before pulling an image')
         self.docker('compose', 'version')
 
@@ -252,12 +252,23 @@ class Deployer:
         return removed
 
     def deploy(self, image, actor, token):
-        self.preflight()
-        with deployment_lock(self.root), self.registry_config():
+        def prepare():
             log('Authenticating with a temporary registry credential')
             self.docker('login', 'ghcr.io', '--username', actor, '--password-stdin', input=token + '\n')
             log('Pulling the tested image before stopping the bot')
             self.docker('pull', image, timeout=600)
+            return image
+
+        with self.registry_config():
+            self.rollout(prepare)
+
+    def rollout(self, prepare, *, pulling=True):
+        """Resolve the target under the same lock as backup, switch and rollback."""
+        self.preflight(pulling=pulling)
+        with deployment_lock(self.root):
+            image = prepare()
+            if image is None:
+                return
             if not self.has_healthcheck(image):
                 raise DeploymentError('Refusing to deploy an image without a healthcheck')
             container = self.current_container(image)

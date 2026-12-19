@@ -1,6 +1,46 @@
 # CI и деплой на VPS с 512 МБ RAM
 
-## Схема
+## Ручной выпуск без GitHub Actions
+
+### На компьютере (Linux/WSL, Git, Python 3, Docker с Buildx и Compose, GitHub CLI)
+
+Один раз: `docker login ghcr.io -u angrydish` с classic PAT `write:packages` через запрос пароля. Для GitHub Release используется отдельная авторизация `gh auth login` с доступом к приватному репозиторию. Если `gh` уже авторизован, но не видит пакет, выполни `gh auth refresh -h github.com -s read:packages`: это позволяет проверить, что пакет приватный. Секреты в репозитории и аргументах команд не нужны.
+
+1. В ветке обнови `VERSION` и `CHANGELOG.md`, сделай коммит с Conventional Commit заголовком. `./release.sh --check` на чистой ветке собирает Linux/amd64 из `git archive`, проверяет метаданные, запускает тесты с лимитами и пробный запуск/откат в отдельном проекте без сети. Обращения к Docker Hub и источникам зависимостей при сборке возможны.
+2. После squash merge PR в `main` выполни на ПК:
+
+```bash
+git switch main
+git pull --ff-only origin main
+./release.sh
+```
+
+Скрипт проверяет актуальность `main`, связь с PR, приватность пакета и включённые immutable releases. Публикует проверенный образ `ghcr.io/angrydish/reels-bot:vX.Y.Z` и GitHub Release. Выводит команду VPS с точным digest. При повторном запуске существующий образ скачивается и заново проверяется, чужой commit под тем же тегом отклоняется. Запускай публикацию с одного ПК; не включай параллельно release workflow. Публикация не перезапускает VPS.
+
+### На уже настроенной VPS
+
+Один раз под владельцем `/opt/reels-bot` войди в GHCR: `docker login ghcr.io -u angrydish`. Введи [отдельный classic PAT только с read:packages](https://github.com/settings/tokens/new?scopes=read:packages&description=reels-bot-vps) как пароль. При истечении токена повтори вход. Команды используют Docker CLI, Buildx, Compose и Python 3.
+
+Установи три файла из проверенного checkout (пример для `v1.2.1` после публикации, можно также взять их из `reels-bot-v1.2.1-deploy.tar.gz` внутри GitHub Release):
+
+```bash
+cd /opt/reels-bot-src
+git fetch origin tag v1.2.1
+git switch --detach v1.2.1
+install -d -m 700 /opt/reels-bot/deploy
+install -m 600 deploy/deploy.py deploy/update.py /opt/reels-bot/deploy/
+install -m 700 update.sh /opt/reels-bot/
+cd /opt/reels-bot
+./update.sh status
+```
+
+Проект на VPS уже содержит `compose.prod.yaml`, `.env`, `data/`, `tmp/`, `secrets/`. Переноси только эти три файла утилиты, не распаковывай архив поверх рабочего каталога. Для дальнейших запусков исходники на VPS не нужны. При изменениях самой утилиты обнови её файлы из нового выпуска.
+
+- Установка: выполни команду с digest из GitHub Release. Короткая форма `./update.sh 1.2.1` сама разрешает тег в digest через GHCR, но не сверяет его с GitHub Release. Обе формы скачивают по digest до остановки бота, проверяют версию, архитектуру, источник и healthcheck. Требуется 2 ГиБ свободного места перед pull.
+- `./update.sh status` показывает фактический образ, версию, здоровье, перезапуски и доступный откат. Если `1.2.0` ставилась вручную и старый `.deployment/current.json` не соответствует контейнеру, до первого успешного обновления будет `no matching local record`.
+- `./update.sh rollback` использует локальный ID предыдущего образа без GHCR. При обновлении и откате создаётся резервная копия `data/` после остановки бота. База не восстанавливается поверх новых данных. После успешного запуска проверь `/status` в Telegram. Старые ручные теги и образы других проектов автоматическая очистка не удаляет.
+
+## Альтернативная схема через Actions (сейчас выключена)
 
 **Ветка → PR с CI → squash merge в main → версия / тег / GitHub Release / private GHCR → SSH → VPS → проверка запуска.**
 
@@ -15,7 +55,7 @@
 - GitHub concurrency и серверный `flock` исключают параллельные деплои. Устаревший commit не разворачивается поверх нового `main`.
 - BOT_TOKEN, cookies и база остаются на VPS. Сервер получает временный `GITHUB_TOKEN` только с `packages: read` через stdin. Временный Docker config удаляется после операции; постоянный PAT на сервере не нужен.
 
-**Для нового сервера автодеплой выключен до настройки secrets и переменной `AUTO_DEPLOY`.** Без них работают CI и публикация релизов. На текущей VPS он уже подключён. Не присылай приватный SSH-ключ, токен бота или cookies в чат.
+**Для нового сервера автодеплой выключен до настройки secrets и переменной `AUTO_DEPLOY`.** На текущем проекте выключен и сам workflow `Release and deploy`. Не присылай приватный SSH-ключ, токен бота или cookies в чат.
 
 ## Требования
 

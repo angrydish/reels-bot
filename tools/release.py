@@ -211,6 +211,7 @@ def bundle(version, sha, image, pr, *, root=ROOT, destination=None):
     archive = destination / ('reels-bot-v' + version + '-deploy.tar.gz')
     # An allowlist, not a checkout archive: never package .env, cookies, SQLite or credentials.
     files = {'deploy/compose.prod.yaml': 'deploy/compose.prod.yaml', 'deploy/deploy.py': 'deploy/deploy.py',
+             'deploy/update.py': 'deploy/update.py', 'update.sh': 'update.sh',
              '.env.example': '.env.example', 'DEPLOYMENT.md': 'DEPLOYMENT.md',
              'CONTRIBUTING.md': 'CONTRIBUTING.md', 'CHANGELOG.md': 'CHANGELOG.md',
              'VERSION': 'VERSION', 'release.json': None}
@@ -219,7 +220,7 @@ def bundle(version, sha, image, pr, *, root=ROOT, destination=None):
             for name, source in sorted(files.items()):
                 data = (root / source).read_bytes() if source else (destination / 'release.json').read_bytes()
                 entry = tarfile.TarInfo('reels-bot-v' + version + '/' + name)
-                entry.size, entry.mode, entry.mtime = len(data), 0o644, 0
+                entry.size, entry.mode, entry.mtime = len(data), (0o755 if name == 'update.sh' else 0o644), 0
                 tar.addfile(entry, io.BytesIO(data))
     assets = [destination / 'CHANGELOG.md', destination / 'release.json', archive]
     checksums = ''.join(hashlib.sha256(path.read_bytes()).hexdigest() + '  ' + path.name + '\n'
@@ -236,8 +237,8 @@ def bundle(version, sha, image, pr, *, root=ROOT, destination=None):
              '- **release.json** — точная связь версии, commit и digest образа.\n'
              '- **reels-bot-v' + version + '-deploy.tar.gz** — production Compose, entrypoint и инструкция; без секретов.\n'
              '- **SHA256SUMS** — контрольные суммы файлов (`sha256sum -c SHA256SUMS`).\n\n'
-             f'## 🚀 Развёртывание\n\n[Инструкция]({WEB}/blob/v{version}/DEPLOYMENT.md) · '
-             f'[Статус выпуска и деплоя]({WEB}/actions/workflows/release.yml)\n\n'
+             f'## 🚀 Развёртывание\n\n[Инструкция]({WEB}/blob/v{version}/DEPLOYMENT.md)\n\n'
+             f'```bash\n./update.sh {version} {image}\n```\n\n'
              'VPS получает этот же образ **по digest**, без повторной сборки. При неудачном запуске возвращается предыдущий образ; база автоматически не откатывается.\n')
     (destination / 'notes.md').write_text(notes)
     return notes, assets
