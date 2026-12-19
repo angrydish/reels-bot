@@ -1,0 +1,4 @@
+services:
+  bot:
+    image: ${COMPOSE_PROJECT_NAME}-bot:source
+    build: .

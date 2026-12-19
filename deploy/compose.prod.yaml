@@ -1,5 +1,6 @@
 services:
   bot:
+    user: "${VIDIK_BOT_USER:-0:0}"
     image: ${BOT_IMAGE:?Set an immutable image reference}
     pull_policy: never
     restart: unless-stopped

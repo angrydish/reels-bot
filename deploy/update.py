@@ -1,4 +1,4 @@
-"""Operator CLI for an existing production Compose installation."""
+"""Install and update release images from a checkout or deployment bundle."""
 import hashlib
 import json
 import os
@@ -7,6 +7,7 @@ import signal
 import shutil
 import sys
 import tempfile
+from pathlib import Path
 
 from .deploy import (Deployer, DeploymentError, IMAGE_ID_RE, IMAGE_RE, IMAGE_REPOSITORY,
                      IMAGE_SOURCE, log)
@@ -35,7 +36,7 @@ class MiniApp:
 
     def settings_digest(self):
         digest = hashlib.sha256()
-        for path in (self.root / '.env', self.root / 'compose.prod.yaml', self.root / 'secrets/duckdns'):
+        for path in (self.root / '.env', self.updater.compose_file, self.root / 'secrets/duckdns'):
             if path.is_file() and not path.is_symlink():
                 digest.update(path.read_bytes())
         return digest.hexdigest()
@@ -225,6 +226,29 @@ class MiniApp:
 
 
 class Updater(Deployer):
+    def bootstrap(self):
+        """Only create missing directories; never replace the operator's settings."""
+        env = self.root / '.env'
+        if (env.is_symlink() or not env.is_file() or env.stat().st_uid != os.geteuid()
+                or env.stat().st_nlink != 1):
+            raise DeploymentError('Create a private .env from .env.example first')
+        env.chmod(0o600)
+        for name in ('data', 'secrets', 'tmp', 'media-cache'):
+            directory = self.root / name
+            if directory.is_symlink():
+                raise DeploymentError(f'Refusing symlinked {name}')
+            directory.mkdir(mode=0o700, exist_ok=True)
+        services = json.loads(self.compose(IMAGE_REPOSITORY + ':status', 'config', '--format', 'json'))['services']
+        token = services['bot']['environment'].get('BOT_TOKEN')
+        if not token or token == 'PUT_TOKEN_HERE':
+            raise DeploymentError('Set BOT_TOKEN in .env')
+
+    def check_project(self):
+        for directory in self.docker('ps', '--all', '--filter', 'label=com.docker.compose.project=reels-bot',
+                '--format', '{{.Label "com.docker.compose.project.working_dir"}}').splitlines():
+            if directory != str(self.root):
+                raise DeploymentError('Another reels-bot installation exists; run update.sh in its directory')
+
     def enrolled(self):
         state = self.app_state()
         legacy = (self.root / 'miniapp.path').exists()
@@ -232,7 +256,7 @@ class Updater(Deployer):
             raise DeploymentError('Set VIDIK_ENABLED explicitly before migrating the existing Mini App')
         if not state and 'VIDIK_ENABLED' not in (self.root / '.env').read_text():
             return None
-        if 'VIDIK_ENABLED' not in (self.root / 'compose.prod.yaml').read_text():
+        if 'VIDIK_ENABLED' not in self.compose_file.read_text():
             raise DeploymentError('Install the 2.2.0 production Compose file')
         config = json.loads(self.compose(self.env['BOT_IMAGE'], '--profile', 'miniapp', 'config', '--format', 'json'))
         services = config['services']
@@ -248,9 +272,11 @@ class Updater(Deployer):
             state = {}
         return MiniApp(self, flag == 'true', env, state)
 
-    def active(self):
+    def active(self, *, allow_missing=False):
         container = self.current_container(IMAGE_REPOSITORY + ':status')
         if not container:
+            if allow_missing:
+                return None, None
             raise DeploymentError('No existing reels-bot container')
         current = self.docker('inspect', '--format', '{{.Image}}', container)
         if not IMAGE_ID_RE.fullmatch(current):
@@ -315,7 +341,7 @@ class Updater(Deployer):
         return image, info
 
     def prepare_version(self, version, expected=None):
-        _, current = self.active()
+        _, current = self.active(allow_missing=True)
         self.miniapp = self.enrolled()
         image, info = self.pull(version, expected)
         labels = info['Config'].get('Labels') or {}
@@ -354,7 +380,10 @@ class Updater(Deployer):
 
 
 def main(args):
-    updater = Updater()
+    updater = Updater(Path(__file__).resolve().parents[1])
+    if os.geteuid():
+        updater.env['VIDIK_BOT_USER'] = f'{os.geteuid()}:{os.getegid()}'
+    updater.check_project()
     if args == ['status']:
         updater.status()
         return
@@ -363,6 +392,7 @@ def main(args):
         updater.rollout(updater.prepare_rollback, pulling=False)
     elif (len(args) in (1, 2) and VERSION.fullmatch(args[0])
           and (len(args) == 1 or IMAGE_RE.fullmatch(args[1]))):
+        updater.bootstrap()
         updater.rollout(lambda: updater.prepare_version(*args))
     else:
         raise DeploymentError('Usage: ./update.sh status | rollback | X.Y.Z [ghcr.io/angrydish/reels-bot@sha256:…]')
