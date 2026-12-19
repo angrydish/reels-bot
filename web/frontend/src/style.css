@@ -63,8 +63,12 @@ input[type=range]::-moz-range-thumb { width: 8px; height: 8px; border: 0; backgr
 .focusToggle { position: absolute; z-index: 2; left: 4px; bottom: 0; width: 44px; height: 44px; }
 .clean :is(aside, section, footer, nav, header, .scope, .dots), .clean article::after { display: none; }
 .clean .focusToggle { left: 12px; bottom: var(--bottom); opacity: .7; background: #10111466; border-radius: 50%; }
-nav { border-top: 1px solid #ffffff12; padding-bottom: var(--bottom); }
-nav button { width: 25%; height: 50px; flex-direction: column; color: #9c9ba5; font-size: 11px; gap: 2px; }
+nav {
+  border-top: 1px solid #ffffff12;
+  padding-bottom: max(34px, var(--bottom));
+  padding-inline: clamp(12px, 5vw, 24px);
+}
+nav button { flex: 1; height: 50px; flex-direction: column; color: #9c9ba5; font-size: 11px; gap: 2px; }
 .page { padding: calc(32px + var(--top)) 18px 32px; height: 100%; overflow: auto; }
 .page button { width: 100%; background: #202127; gap: 14px; padding: 14px; margin-bottom: 12px; border-radius: 16px; justify-content: flex-start; text-align: left; }
 .page img { width: 64px; height: 96px; object-fit: cover; border-radius: 9px; }
