@@ -105,8 +105,16 @@ jobs:
       - uses: ./.github/actions/test-image
         with:
           image: ${{ env.IMAGE }}
-      - name: Test and publish versioned Mini App images
-        run: bash tools/miniapp.sh publish
+      - name: Test and publish Web
+        uses: ./.github/actions/miniapp
+        with:
+          part: web
+          publish: 'true'
+      - name: Test and publish Caddy
+        uses: ./.github/actions/miniapp
+        with:
+          part: caddy
+          publish: 'true'
       - name: Push the tested image and publish the complete release
         id: release
         env:

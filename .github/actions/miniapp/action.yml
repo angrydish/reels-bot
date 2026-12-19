@@ -1,0 +1,61 @@
+name: Build and verify a Mini App component
+description: Cache independent BuildKit layers and test the exact local image before publication
+inputs:
+  part:
+    description: web or caddy
+    required: true
+  publish:
+    description: Reuse an immutable version or publish a new image
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - id: image
+      shell: bash
+      env:
+        PART: ${{ inputs.part }}
+        PUBLISH: ${{ inputs.publish }}
+      run: |
+        [[ "$PART" == web || "$PART" == caddy ]]
+        version=$(cat VERSION)
+        tag="ghcr.io/angrydish/reels-bot:v$version-$PART"
+        existing=''
+        if [[ "$PUBLISH" == true ]]; then
+          existing=$(python3 - "$version" "$PART" <<'PY'
+        import os, sys
+        from tools.release import registry_image
+        print(registry_image(sys.argv[1], os.environ['REGISTRY_ACTOR'],
+                             os.environ['REGISTRY_TOKEN'], component=sys.argv[2]))
+        PY
+          )
+          if [[ -n "$existing" ]]; then
+            DOCKER_CONFIG="$REGISTRY_CONFIG" docker pull "$existing"
+            docker tag "$existing" "$tag"
+          fi
+        fi
+        printf 'existing=%s\ntag=%s\nversion=%s\n' "$existing" "$tag" "$version" >> "$GITHUB_OUTPUT"
+    - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+      if: steps.image.outputs.existing == ''
+      with:
+        context: ${{ inputs.part }}
+        platforms: linux/amd64
+        load: true
+        tags: ${{ steps.image.outputs.tag }}
+        labels: |
+          org.opencontainers.image.revision=${{ github.sha }}
+          io.vidik.component=${{ inputs.part }}
+          io.vidik.version=${{ steps.image.outputs.version }}
+        cache-from: type=gha,scope=vidik-${{ inputs.part }}
+        cache-to: type=gha,scope=vidik-${{ inputs.part }},mode=max,ignore-error=true
+    - shell: bash
+      env:
+        PART: ${{ inputs.part }}
+        TAG: ${{ steps.image.outputs.tag }}
+      run: |
+        test "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$TAG")" = "$GITHUB_SHA"
+        bash tools/miniapp.sh verify "$PART"
+    - if: inputs.publish == 'true' && steps.image.outputs.existing == ''
+      shell: bash
+      env:
+        TAG: ${{ steps.image.outputs.tag }}
+      run: DOCKER_CONFIG="$REGISTRY_CONFIG" docker push "$TAG"

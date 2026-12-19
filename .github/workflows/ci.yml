@@ -4,8 +4,6 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, edited, ready_for_review]
-  push:
-    branches-ignore: [main]
   workflow_dispatch:
 
 permissions:
@@ -24,6 +22,10 @@ jobs:
     name: PR policy
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      bot: ${{ steps.scope.outputs.bot }}
+      web: ${{ steps.scope.outputs.web }}
+      caddy: ${{ steps.scope.outputs.caddy }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,15 +46,17 @@ jobs:
           "$RUNNER_TEMP/gitleaks" dir --redact=100 .
       - name: Check version, changelog and Conventional Commit title
         run: python3 tools/release.py policy
-
-  test:
-    name: Tests (1 CPU, 384 MiB)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - name: Select checks for the merged tree
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ -n "$BASE" ]]; then
+            git diff --check "$BASE" HEAD
+            git diff --name-only --no-renames -z "$BASE" HEAD | python3 tools/ci_scope.py >> "$GITHUB_OUTPUT"
+          else
+            printf 'bot=true\nweb=true\ncaddy=true\n' >> "$GITHUB_OUTPUT"
+          fi
       - name: Lint workflow (verified actionlint binary)
         run: |
           curl --fail --silent --show-error --location \
@@ -61,6 +65,17 @@ jobs:
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -color
+
+  bot:
+    name: Bot and Docker rollback
+    needs: policy
+    if: needs.policy.outputs.bot == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -73,5 +88,58 @@ jobs:
       - uses: ./.github/actions/test-image
         with:
           image: reels-bot:ci
-      - name: Build and verify optional Mini App
-        run: bash tools/miniapp.sh
+
+  web:
+    name: Web API and Chromium
+    needs: policy
+    if: needs.policy.outputs.web == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - uses: ./.github/actions/miniapp
+        with:
+          part: web
+      - name: Exercise the built UI in mobile Chromium
+        run: |
+          npm ci --prefix tests/browser --ignore-scripts --no-audit --no-fund
+          container=$(docker run --rm -d -p 127.0.0.1::8000 --memory=192m --cpus=0.5 --pids-limit=32 \
+            --read-only "ghcr.io/angrydish/reels-bot:v$(cat VERSION)-web")
+          trap 'docker rm -f "$container"' EXIT
+          export WEB_ORIGIN="http://$(docker port "$container" 8000/tcp)"
+          curl --retry 8 --retry-connrefused --retry-all-errors --retry-delay 1 -fsS "$WEB_ORIGIN/health"
+          CHROME_BIN=$(command -v google-chrome) node tests/browser/feed.cjs
+
+  caddy:
+    name: Caddy
+    needs: policy
+    if: needs.policy.outputs.caddy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - uses: ./.github/actions/miniapp
+        with:
+          part: caddy
+
+  test:
+    name: Tests (1 CPU, 384 MiB)
+    if: always()
+    needs: [policy, bot, web, caddy]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require every selected check to pass
+        env:
+          JOBS: ${{ toJSON(needs) }}
+        run: |
+          jq -e '.policy.result == "success" and
+            ([.policy.outputs as $plan | to_entries[] | select(.key != "policy") |
+              ($plan[.key] == "true" and .value.result == "success") or
+              ($plan[.key] == "false" and .value.result == "skipped")] | all)' <<< "$JOBS"

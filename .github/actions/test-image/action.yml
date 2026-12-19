@@ -30,5 +30,12 @@ runs:
       env:
         TEST_IMAGE: ${{ inputs.image }}
       run: |
-        python3 tests/deploy_smoke.py "$TEST_IMAGE"
-        python3 tests/miniapp_smoke.py "$TEST_IMAGE"
+        # Both tests create unique Compose projects and use only local images.
+        python3 tests/deploy_smoke.py "$TEST_IMAGE" &
+        bot=$!
+        python3 tests/miniapp_smoke.py "$TEST_IMAGE" &
+        combined=$!
+        status=0
+        wait "$bot" || status=1
+        wait "$combined" || status=1
+        exit "$status"
