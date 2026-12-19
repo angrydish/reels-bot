@@ -18,6 +18,10 @@ feat/* или fix/* → push → CI → pull request → обязательны�
 
 ## 1. Отдельная ветка
 
+Перед первым коммитом скопируй свой адрес `noreply` из [GitHub → Emails](https://github.com/settings/emails) и задай его командой `git config --local user.email "АДРЕС_ИЗ_GITHUB"`. Проверь автора и коммитера через `git var GIT_AUTHOR_IDENT` и `git var GIT_COMMITTER_IDENT`.
+
+Перед отправкой ветки выполни `python3 tools/check_privacy.py origin/main..HEAD` и `gitleaks git --redact=100 --log-opts=origin/main..HEAD`. CI проверяет адреса автора, коммитера и соавторов, изменения в ветке и текущие файлы. Проверка на GitHub запускается уже после отправки коммитов.
+
 ```bash
 git switch main
 git pull --ff-only
