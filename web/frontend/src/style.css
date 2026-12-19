@@ -1,7 +1,8 @@
 :root { font: 16px system-ui, sans-serif; color-scheme: dark; --accent: #c4fa68; }
 :root {
   --top: max(env(safe-area-inset-top, 0px), var(--tg-safe-area-inset-top, 0px)) + var(--tg-content-safe-area-inset-top, 0px);
-  --bottom: max(env(safe-area-inset-bottom, 0px), var(--tg-safe-area-inset-bottom, 0px)) + var(--tg-content-safe-area-inset-bottom, 0px);
+  /* Rounded display corners aren't always reflected in WebView insets. */
+  --bottom: max(20px, calc(max(env(safe-area-inset-bottom, 0px), var(--tg-safe-area-inset-bottom, 0px)) + var(--tg-content-safe-area-inset-bottom, 0px)));
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; scrollbar-width: none; }
 body { background: radial-gradient(ellipse at top, #292341, #0b0b10) !important; overflow: hidden; }
@@ -61,8 +62,8 @@ input[type=range]:active::-webkit-slider-thumb { transform: scale(2); }
 input[type=range]::-moz-range-thumb { width: 8px; height: 8px; border: 0; background: var(--accent); }
 .focusToggle { position: absolute; z-index: 2; left: 4px; bottom: 0; width: 44px; height: 44px; }
 .clean :is(aside, section, footer, nav, header, .scope, .dots), .clean article::after { display: none; }
-.clean .focusToggle { bottom: calc(6px + var(--bottom)); opacity: .7; background: #10111466; border-radius: 50%; }
-nav { border-top: 1px solid #ffffff12; padding-bottom: max(2px, calc(var(--bottom))); }
+.clean .focusToggle { left: 12px; bottom: var(--bottom); opacity: .7; background: #10111466; border-radius: 50%; }
+nav { border-top: 1px solid #ffffff12; padding-bottom: var(--bottom); }
 nav button { width: 25%; height: 50px; flex-direction: column; color: #9c9ba5; font-size: 11px; gap: 2px; }
 .page { padding: calc(32px + var(--top)) 18px 32px; height: 100%; overflow: auto; }
 .page button { width: 100%; background: #202127; gap: 14px; padding: 14px; margin-bottom: 12px; border-radius: 16px; justify-content: flex-start; text-align: left; }
@@ -76,7 +77,7 @@ nav button { width: 25%; height: 50px; flex-direction: column; color: #9c9ba5; f
 aside button { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 .voters { position: fixed; inset: auto 0 0; width: min(100%,500px); max-width: 100%; max-height: 85dvh; margin: auto auto 0; padding: 0; background: #191a1f; border: 0; border-radius: 24px 24px 0 0; color: white; }
 .voters::backdrop { background: #05060aa6; }
-.voters > div { padding: 8px 14px max(16px,calc(var(--bottom))); }
+.voters > div { padding: 8px 14px var(--bottom); }
 .voters > div::before { content: ''; display: block; width: 36px; height: 4px; background: #54555c; border-radius: 8px; margin: 0 auto; }
 .sheetTitle, .filters, .voters li, .metrics { display: flex; align-items: center; gap: 6px; }
 .sheetTitle { justify-content: space-between; padding-left: 6px; }
