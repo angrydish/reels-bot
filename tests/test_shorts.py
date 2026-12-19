@@ -4,8 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from core import extract_urls, normalize_url, only_links
-from downloader import DownloadError, download, failure_message
+from reels_bot.core import extract_urls, normalize_url, only_links
+from reels_bot.downloader import DownloadError, download, failure_message
 
 SHORT = 'https://www.youtube.com/shorts/BGQWPY4IigY/'
 
@@ -47,11 +47,11 @@ class ShortsDownloaderTests(unittest.IsolatedAsyncioTestCase):
             video = Path(tmp) / 'video.mp4'
             video.write_bytes(b'test video')
             process = SimpleNamespace(returncode=0, wait=AsyncMock(return_value=0))
-            with patch('downloader.asyncio.create_subprocess_exec', AsyncMock(return_value=process)) as create:
+            with patch('reels_bot.downloader.asyncio.create_subprocess_exec', AsyncMock(return_value=process)) as create:
                 result = await download(SHORT, tmp, cookies='/not/a/real/instagram-cookie-file')
             self.assertEqual(result, video)
             args = create.call_args.args
-            self.assertTrue(args[1].endswith('youtube_worker.py'))
+            self.assertEqual(tuple(args[1:3]), ('-m', 'reels_bot.workers.youtube'))
             self.assertIn('--js-runtimes', args)
             self.assertIn('--merge-output-format', args)
             self.assertNotIn('--cookies', args)
@@ -63,6 +63,6 @@ class ShortsDownloaderTests(unittest.IsolatedAsyncioTestCase):
             with video.open('wb') as stream:
                 stream.truncate(48_000_001)
             process = SimpleNamespace(returncode=0, wait=AsyncMock(return_value=0))
-            with patch('downloader.asyncio.create_subprocess_exec', AsyncMock(return_value=process)):
+            with patch('reels_bot.downloader.asyncio.create_subprocess_exec', AsyncMock(return_value=process)):
                 with self.assertRaises(DownloadError):
                     await download(SHORT, tmp)

@@ -11,15 +11,15 @@ from tempfile import TemporaryDirectory
 from dotenv import load_dotenv
 from telegram import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputFile,
                       InputMediaPhoto, InputMediaVideo, ReplyParameters)
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, EndPointNotFound, NetworkError, TelegramError
 from telegram.ext import (AIORateLimiter, Application, CallbackQueryHandler,
                           CommandHandler, MessageHandler, filters)
 from telegram.request import HTTPXRequest
 
-from core import REACTIONS, Store, extract_urls, only_links
-from downloader import MAX_ALBUM_ITEMS, DownloadError, download, photo_has_music, read_album, render_music
-from healthcheck import HealthMarker
-from vk_bridge import VKBridge, VKConfig, VKJob
+from reels_bot.core import REACTIONS, Store, extract_urls, only_links
+from reels_bot.downloader import MAX_ALBUM_ITEMS, DownloadError, download, photo_has_music, read_album, render_music
+from reels_bot.healthcheck import HealthMarker
+from reels_bot.vk_bridge import VKBridge, VKConfig, VKJob
 
 LOG = logging.getLogger('reels_bot')
 HELP = ('Кидай ссылку на Instagram, kkinstagram.com, YouTube Shorts или TikTok — пришлю видео сюда.\n'
@@ -93,6 +93,7 @@ class Job:
     message: object
     urls: list[str]
     delete_original: bool
+    rich: bool = False
 
     @property
     def key(self):
@@ -244,14 +245,24 @@ class ReelsBot:
         await message.reply_text('Удаление включено: только сообщения из ссылок и только после отправки всех видео.'
                                  if enabled else 'Удаление выключено. Сообщения остаются на месте.')
 
-    async def receive(self, update, context):
+    async def rich(self, update, context):
+        await self.receive(update, context, rich=True)
+
+    async def receive(self, update, context, *, rich=False):
         # Edits and channel posts are intentionally excluded.
         message = update.message
         if not message or not self.allowed(update):
             return
-        text = message.text or message.caption or ''
-        entities = message.entities or message.caption_entities or ()
+        source = message
+        if rich and not context.args and message.reply_to_message:
+            source = message.reply_to_message
+        text = source.text or source.caption or ''
+        entities = source.entities or source.caption_entities or ()
         urls = extract_urls(text, [e.url for e in entities if e.type == 'text_link' and e.url])
+        if rich and (len(urls) != 1 or urls[0].startswith('https://www.youtube.com/')):
+            await message.reply_text('Пришли /rich и одну ссылку на альбом TikTok или Instagram '
+                                     'или ответь командой /rich на сообщение со ссылкой.')
+            return
         if not urls:
             return
         if len(urls) > 3:
@@ -266,8 +277,8 @@ class ReelsBot:
             await message.reply_text('Очередь заполнена. Пришли ссылку чуть позже.')
             return
         self.pending.add(key)
-        self.queue.put_nowait(Job(message, urls, bool(message.text and only_links(text)
-                                 and self.store.auto_delete(message.chat_id))))
+        self.queue.put_nowait(Job(message, urls, bool(not rich and message.text and only_links(text)
+                                 and self.store.auto_delete(message.chat_id)), rich=rich))
 
     async def process(self, job, bot):
         message = job.message
@@ -281,6 +292,9 @@ class ReelsBot:
                 has_photo |= previous_kind in ('photo', 'album')
                 continue
             cached = self.store.cached_media(chat, url)
+            if job.rich:
+                await self.rich_album(bot, message, url, author, cached)
+                return
             if cached and cached[1] == 'album':
                 data = album_cache(cached[0])
                 if data:
@@ -342,6 +356,65 @@ class ReelsBot:
                 await message.delete()
             except TelegramError:
                 await message.reply_text('Видео отправлено, но удалить ссылку не получилось. Проверь право бота на удаление сообщений.')
+
+    async def rich_album(self, bot, message, url, author, cached):
+        data = album_cache(cached[0]) if cached and cached[1] == 'album' else None
+        try:
+            if data:
+                try:
+                    mid = await self.send_rich(bot, message, author, data, cached=True)
+                except BadRequest as exc:
+                    if not any(term in str(exc).lower() for term in ('file identifier', 'file_id', 'file reference')):
+                        raise
+                    data = None
+            if not data:
+                with TemporaryDirectory(prefix='reels-rich-') as tmp:
+                    path = await download(url, tmp, self.cookies)
+                    if path.name != 'album.json':
+                        raise DownloadError('Для /rich нужен альбом из двух или более вложений. '
+                                            'Для одного фото или видео пришли ссылку без команды.')
+                    mid = await self.send_rich(bot, message, author, read_album(path))
+        except (BadRequest, EndPointNotFound):
+            raise DownloadError('Telegram отклонил экспериментальный пост. '
+                                'Для обычного альбома пришли ссылку без /rich.') from None
+        except NetworkError:
+            raise DownloadError('Не удалось подтвердить отправку /rich. Проверь чат перед повтором.') from None
+        self.store.register(message.chat_id, mid)
+        self.store.mark_sent(message.chat_id, message.message_id, url, 'rich')
+
+    @staticmethod
+    async def send_rich(bot, message, author, data, *, cached=False):
+        # PTB 22.8 supports new Bot API endpoints via do_api_request. Nested
+        # media need explicit attach:// references to top-level multipart fields.
+        params = {'chat_id': message.chat_id, 'reply_markup': keyboard()}
+        # A regular reply may carry the parent message ID even outside forums.
+        if message.is_topic_message and message.message_thread_id:
+            params['message_thread_id'] = message.message_thread_id
+        with ExitStack() as stack:
+            def block(kind, name, value):
+                if not cached:
+                    params[name] = InputFile(stack.enter_context(value.open('rb')),
+                                             filename=value.name, read_file_handle=False)
+                    value = 'attach://' + name
+                return {'type': kind, kind: {'type': kind, 'media': value}}
+
+            slides = []
+            for index, item in enumerate(data['items']):
+                path, kind = (item['file_id'], item['kind']) if cached else item
+                slides.append(block(kind, f'slide{index}', path))
+            blocks = [{'type': 'paragraph', 'text': f'Принёс: {author}'},
+                      {'type': 'slideshow', 'blocks': slides}]
+            if data['audio']:
+                blocks.append(block('audio', 'soundtrack', data['audio']))
+            elif data['audio_status'] == 'failed':
+                blocks.append({'type': 'paragraph', 'text': 'Музыку загрузить не удалось.'})
+            params['rich_message'] = {'blocks': blocks}
+            result = await bot.do_api_request('sendRichMessage', api_kwargs=params,
+                                              read_timeout=90, write_timeout=90)
+        mid = result.get('message_id') if isinstance(result, dict) else None
+        if type(mid) is not int or mid <= 0:
+            raise DownloadError('Telegram не подтвердил отправку /rich. Проверь чат перед повтором.')
+        return mid
 
     async def send_album(self, bot, message, url, author, manifest=None, cached=None):
         chat, source = message.chat_id, message.message_id
@@ -608,6 +681,7 @@ def main():
            .post_init(service.initialize).post_stop(service.stop).build())
     app.add_handler(CommandHandler(['start', 'help'], service.start))
     app.add_handler(CommandHandler('status', service.status))
+    app.add_handler(CommandHandler('rich', service.rich))
     app.add_handler(CommandHandler('autodelete', service.auto_delete))
     app.add_handler(CommandHandler('vk_link', service.vk_link))
     app.add_handler(CommandHandler('vk_links', service.vk_links))
@@ -617,9 +691,3 @@ def main():
     app.add_error_handler(on_error)
     app.run_polling(allowed_updates=['message', 'callback_query'], drop_pending_updates=False,
                     bootstrap_retries=3)
-
-
-if __name__ == '__main__':
-    logging.basicConfig(level=logging.WARNING, format='%(asctime)s %(levelname)s %(name)s %(message)s')
-    LOG.setLevel(logging.INFO)
-    main()

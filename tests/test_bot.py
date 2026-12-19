@@ -9,9 +9,9 @@ from unittest.mock import AsyncMock, patch
 
 from telegram.error import BadRequest
 
-from bot import Job, MusicJob, ReelsBot
-from core import Store, extract_urls, normalize_url, only_links
-from downloader import DownloadError, download
+from reels_bot.bot import Job, MusicJob, ReelsBot
+from reels_bot.core import Store, extract_urls, normalize_url, only_links
+from reels_bot.downloader import DownloadError, download
 
 URL = 'https://www.instagram.com/reel/De0os4tOM3t/'
 
@@ -106,7 +106,7 @@ class StoreTests(unittest.TestCase):
                 store.close()
 
     def test_cache_is_bounded_persistent_and_scoped_to_chat(self):
-        with tempfile.TemporaryDirectory() as directory, patch('core.CACHE_LIMIT', 2):
+        with tempfile.TemporaryDirectory() as directory, patch('reels_bot.core.CACHE_LIMIT', 2):
             path = Path(directory) / 'cache.db'
             store = Store(path)
             store.cache_media(1, URL, 'file1', 'photo')
@@ -177,7 +177,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_success_then_delete(self):
         self.store.set_auto_delete(-100, True)
-        with patch('bot.download', self.fake_download):
+        with patch('reels_bot.bot.download', self.fake_download):
             await self.service.process(Job(self.message, [URL], True), self.bot)
         self.bot.send_video.assert_awaited_once()
         self.assertEqual(self.bot.send_video.call_args.kwargs['message_thread_id'], 5)
@@ -185,7 +185,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.store.was_sent(-100, 7, URL))
 
     async def test_download_failure_never_deletes(self):
-        with patch('bot.download', AsyncMock(side_effect=DownloadError('no'))):
+        with patch('reels_bot.bot.download', AsyncMock(side_effect=DownloadError('no'))):
             with self.assertRaises(DownloadError):
                 await self.service.process(Job(self.message, [URL], True), self.bot)
         self.message.delete.assert_not_awaited()
@@ -194,14 +194,14 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
     async def test_send_failure_never_deletes(self):
         self.store.set_auto_delete(-100, True)
         self.bot.send_video.side_effect = RuntimeError('Telegram unavailable')
-        with patch('bot.download', self.fake_download):
+        with patch('reels_bot.bot.download', self.fake_download):
             with self.assertRaises(RuntimeError):
                 await self.service.process(Job(self.message, [URL], True), self.bot)
         self.message.delete.assert_not_awaited()
         self.assertFalse(self.store.was_sent(-100, 7, URL))
 
     async def test_disabled_during_download(self):
-        with patch('bot.download', self.fake_download):
+        with patch('reels_bot.bot.download', self.fake_download):
             await self.service.process(Job(self.message, [URL], True), self.bot)
         self.message.delete.assert_not_awaited()
 
@@ -213,12 +213,12 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
                 raise DownloadError('no')
             return await self.fake_download(url, directory, cookies)
         job = Job(self.message, [URL, other], True)
-        with patch('bot.download', partial):
+        with patch('reels_bot.bot.download', partial):
             with self.assertRaises(DownloadError):
                 await self.service.process(job, self.bot)
         self.message.delete.assert_not_awaited()
         self.assertEqual(self.bot.send_video.await_count, 1)
-        with patch('bot.download', self.fake_download):
+        with patch('reels_bot.bot.download', self.fake_download):
             await self.service.process(job, self.bot)
         self.assertEqual(self.bot.send_video.await_count, 2)
         self.message.delete.assert_awaited_once()
@@ -291,8 +291,8 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         async def timeout(awaitable, timeout):
             await awaitable
             raise TimeoutError
-        with patch('downloader.asyncio.create_subprocess_exec', AsyncMock(return_value=process)), \
-             patch('downloader.asyncio.wait_for', timeout), patch('downloader.os.killpg') as kill:
+        with patch('reels_bot.downloader.asyncio.create_subprocess_exec', AsyncMock(return_value=process)), \
+             patch('reels_bot.downloader.asyncio.wait_for', timeout), patch('reels_bot.downloader.os.killpg') as kill:
             with self.assertRaises(DownloadError):
                 await download(URL, self.tmp.name, timeout=.01)
             kill.assert_called_once()
@@ -306,16 +306,16 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(upload.input_file_content.read(4), b'test')
             return SimpleNamespace(message_id=99, video=SimpleNamespace(file_id='video-id'))
         self.bot.send_video.side_effect = inspect
-        with patch('bot.download', self.fake_download):
+        with patch('reels_bot.bot.download', self.fake_download):
             await self.service.process(Job(self.message, [URL], False), self.bot)
         upload = self.bot.send_video.call_args.kwargs['video']
         self.assertTrue(upload.input_file_content.closed)
 
     async def test_repeated_link_uses_telegram_cache_without_download(self):
-        with patch('bot.download', self.fake_download):
+        with patch('reels_bot.bot.download', self.fake_download):
             await self.service.process(Job(self.message, [URL], False), self.bot)
         self.message.message_id = 8
-        with patch('bot.download', AsyncMock()) as downloader:
+        with patch('reels_bot.bot.download', AsyncMock()) as downloader:
             await self.service.process(Job(self.message, [URL], False), self.bot)
         downloader.assert_not_awaited()
         self.assertEqual(self.bot.send_video.call_args.kwargs['video'], 'video-id')
@@ -325,7 +325,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.store.cache_media(-100, URL, 'expired-id', 'video')
         self.bot.send_video.side_effect = [BadRequest('Wrong file identifier/HTTP URL specified'),
             SimpleNamespace(message_id=99, video=SimpleNamespace(file_id='new-id'))]
-        with patch('bot.download', self.fake_download):
+        with patch('reels_bot.bot.download', self.fake_download):
             await self.service.process(Job(self.message, [URL], False), self.bot)
         self.assertEqual(self.bot.send_video.await_count, 2)
         self.assertEqual(self.store.cached_media(-100, URL), ('new-id', 'video'))
@@ -333,7 +333,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
     async def test_unrelated_telegram_error_does_not_trigger_download(self):
         self.store.cache_media(-100, URL, 'valid-id', 'video')
         self.bot.send_video.side_effect = BadRequest('Not enough rights to send videos')
-        with patch('bot.download', AsyncMock()) as downloader:
+        with patch('reels_bot.bot.download', AsyncMock()) as downloader:
             with self.assertRaises(BadRequest):
                 await self.service.process(Job(self.message, [URL], True), self.bot)
         downloader.assert_not_awaited()
@@ -346,14 +346,14 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
             photo.write_bytes(b'\xff\xd8\xffphoto')
             return photo
         self.store.set_auto_delete(-100, True)
-        with patch('bot.download', photo_download):
+        with patch('reels_bot.bot.download', photo_download):
             await self.service.process(Job(self.message, [URL], True), self.bot)
         self.bot.send_photo.assert_awaited_once()
         self.assertIn('без музыки', self.bot.send_photo.call_args.kwargs['caption'])
         self.assertEqual(self.store.sent_kind(-100, 7, URL), 'photo')
         self.assertEqual(self.store.toggle_vote(-100, 100, 42, 0), [1, 0, 0, 0])
         self.message.message_id = 8
-        with patch('bot.download', AsyncMock()) as downloader:
+        with patch('reels_bot.bot.download', AsyncMock()) as downloader:
             await self.service.process(Job(self.message, [URL], True), self.bot)
         downloader.assert_not_awaited()
         self.assertEqual(self.bot.send_photo.call_args.kwargs['photo'], 'photo-id')
@@ -363,7 +363,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.store.set_auto_delete(-100, True)
         self.store.mark_sent(-100, 7, URL, 'photo')
         other = 'https://www.instagram.com/reel/other/'
-        with patch('bot.download', self.fake_download):
+        with patch('reels_bot.bot.download', self.fake_download):
             await self.service.process(Job(self.message, [URL, other], True), self.bot)
         self.message.delete.assert_not_awaited()
         self.bot.send_video.assert_awaited_once()
@@ -409,7 +409,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
             photo.write_bytes(b'\xff\xd8\xffphoto')
             (Path(directory) / 'photo_music.json').write_text('{"available":true}')
             return photo
-        with patch('bot.download', photo_download):
+        with patch('reels_bot.bot.download', photo_download):
             await self.service.process(Job(self.message, [URL], True), self.bot)
         markup = self.bot.send_photo.call_args.kwargs['reply_markup']
         self.assertEqual(markup.inline_keyboard[1][0].callback_data, 'music')
@@ -417,7 +417,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.store.cached_music(-100, URL))
         self.message.message_id = 8
         self.bot.send_photo.return_value = SimpleNamespace(message_id=101, photo=[SimpleNamespace(file_id='photo-id')])
-        with patch('bot.download', AsyncMock()) as downloader:
+        with patch('reels_bot.bot.download', AsyncMock()) as downloader:
             await self.service.process(Job(self.message, [URL], False), self.bot)
         downloader.assert_not_awaited()
         self.assertEqual(self.bot.send_photo.call_args.kwargs['reply_markup'].inline_keyboard[1][0].callback_data, 'music')
@@ -433,13 +433,13 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.store.db.execute('INSERT INTO media_cache(chat,url,file_id,kind,used_at,music) VALUES (?,?,?,?,?,NULL)',
                               (-100, URL, 'old', 'photo', 0))
         self.store.db.commit()
-        with patch('bot.download', AsyncMock(side_effect=self.fake_download)) as downloader:
+        with patch('reels_bot.bot.download', AsyncMock(side_effect=self.fake_download)) as downloader:
             await self.service.process(Job(self.message, [URL], False), self.bot)
         downloader.assert_awaited_once()
 
     async def test_music_click_only_queues_and_deduplicates(self):
         update = self.music_update()
-        with patch('bot.render_music', AsyncMock()) as render:
+        with patch('reels_bot.bot.render_music', AsyncMock()) as render:
             await self.service.make_music(update, None)
             await self.service.make_music(update, None)
         render.assert_not_awaited()
@@ -482,7 +482,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         update = self.music_update()
         self.store.toggle_vote(-100, 100, 42, 0)
         job = MusicJob(update.callback_query.message, URL, 'Никита')
-        with patch('bot.render_music', self.fake_music_render):
+        with patch('reels_bot.bot.render_music', self.fake_music_render):
             await self.service.process_music(job, self.bot)
         options = self.bot.send_video.call_args.kwargs
         self.assertEqual(options['message_thread_id'], 5)
@@ -495,7 +495,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         markup = self.bot.edit_message_reply_markup.call_args.kwargs['reply_markup']
         self.assertEqual(len(markup.inline_keyboard), 1)
         update.callback_query.message.delete.assert_not_awaited()
-        with patch('bot.render_music', AsyncMock()) as render:
+        with patch('reels_bot.bot.render_music', AsyncMock()) as render:
             await self.service.process_music(job, self.bot)
         render.assert_not_awaited()
         self.assertEqual(self.bot.send_video.await_count, 1)
@@ -503,7 +503,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
     async def test_music_video_cache_avoids_second_render(self):
         update = self.music_update()
         self.store.cache_media(-100, URL + '#music-video', 'rendered-id', 'video')
-        with patch('bot.render_music', AsyncMock()) as render:
+        with patch('reels_bot.bot.render_music', AsyncMock()) as render:
             await self.service.process_music(MusicJob(update.callback_query.message, URL, 'Никита'), self.bot)
         render.assert_not_awaited()
         self.assertEqual(self.bot.send_video.call_args.kwargs['video'], 'rendered-id')
@@ -511,7 +511,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
     async def test_music_failure_keeps_photo_and_allows_retry(self):
         update = self.music_update()
         await self.service.make_music(update, None)
-        with patch('bot.render_music', AsyncMock(side_effect=DownloadError('Музыка недоступна'))):
+        with patch('reels_bot.bot.render_music', AsyncMock(side_effect=DownloadError('Музыка недоступна'))):
             task = asyncio.create_task(self.service.worker(SimpleNamespace(bot=self.bot)))
             try:
                 with self.assertLogs('reels_bot', level='WARNING'):

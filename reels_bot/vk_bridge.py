@@ -17,8 +17,8 @@ import httpx
 from telegram import InputFile
 from telegram.error import NetworkError
 
-from downloader import MAX_BYTES, DownloadError, run_process
-from vk_worker import normalize_vk
+from reels_bot.downloader import MAX_BYTES, DownloadError, run_process
+from reels_bot.workers.vk import normalize_vk
 
 LOG = logging.getLogger('reels_bot.vk')
 CODE_TTL = 600
@@ -198,7 +198,7 @@ def video_urls(message):
 
 async def download_vk(url, directory):
     root = Path(directory)
-    code = await run_process([sys.executable, str(Path(__file__).with_name('vk_worker.py')), url, str(root)],
+    code = await run_process([sys.executable, '-m', 'reels_bot.workers.vk', url, str(root)],
                              root / 'vk.log', 150, 'ВКонтакте')
     path = root / 'video.mp4'
     if code or not path.exists() or not 0 < path.stat().st_size <= MAX_BYTES:

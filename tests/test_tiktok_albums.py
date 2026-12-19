@@ -8,11 +8,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from yt_dlp import YoutubeDL
 
-from bot import Job, ReelsBot
-from core import Store, extract_urls, normalize_url
-from download_limits import DownloadLimitExceeded
-from downloader import DownloadError, download, failure_message, read_album
-from tiktok_worker import TikTokError, fetch, media_url, options, resolve_url, save_asset, tiktok_extractor
+from reels_bot.bot import Job, ReelsBot
+from reels_bot.core import Store, extract_urls, normalize_url
+from reels_bot.download_limits import DownloadLimitExceeded
+from reels_bot.downloader import DownloadError, download, failure_message, read_album
+from reels_bot.workers.tiktok import TikTokError, fetch, media_url, options, resolve_url, save_asset, tiktok_extractor
 
 SHORT = 'https://vt.tiktok.com/ZSpNGABeo/'
 POST_ID = '7704379303017909512'
@@ -122,7 +122,7 @@ class TikTokAlbumTests(unittest.TestCase):
         for audio, marker in ((False, 'PHOTO_TOO_LARGE'), (True, 'MUSIC_TOO_LARGE')):
             for headers in ({}, {'Content-Length': '100'}):
                 client = SimpleNamespace(urlopen=MagicMock(return_value=response(IMAGE, JPEG * 10, headers)))
-                with patch('tiktok_worker.MAX_PHOTO_BYTES', 8), patch('tiktok_worker.MAX_AUDIO_BYTES', 8):
+                with patch('reels_bot.workers.tiktok.MAX_PHOTO_BYTES', 8), patch('reels_bot.workers.tiktok.MAX_AUDIO_BYTES', 8):
                     with self.assertRaisesRegex(TikTokError, marker):
                         save_asset(client, [IMAGE], self.root, 'asset', audio=audio)
                 self.assertFalse(list(self.root.iterdir()))
@@ -140,7 +140,7 @@ class TikTokAlbumTests(unittest.TestCase):
             with self.assertRaisesRegex(TikTokError, diagnostic):
                 fetch(client, PHOTO, self.root)
             client.urlopen.assert_not_called()
-        with patch('tiktok_worker.MAX_ALBUM_BYTES', len(JPEG)):
+        with patch('reels_bot.workers.tiktok.MAX_ALBUM_BYTES', len(JPEG)):
             with self.assertRaisesRegex(TikTokError, 'ALBUM_TOO_LARGE'):
                 fetch(self.client(), PHOTO, self.root)
         self.assertFalse((self.root / 'album.json').exists())
@@ -189,14 +189,14 @@ class TikTokAlbumPipelineTests(unittest.IsolatedAsyncioTestCase):
             root = Path(tmp)
             client = album_client()
             async def run(args, diagnostics, timeout, source):
-                self.assertTrue(args[1].endswith('tiktok_worker.py'))
+                self.assertEqual(tuple(args[1:3]), ('-m', 'reels_bot.workers.tiktok'))
                 self.assertNotIn('--cookies', args)
                 self.assertNotIn('--music-video', args)
                 fetch(client, PHOTO, root)
                 return 0
             async def audio(directory):
                 (Path(directory) / 'album-audio.m4a').write_bytes(b'audio')
-            with patch('downloader.run_process', run), patch('downloader.prepare_album_audio', audio):
+            with patch('reels_bot.downloader.run_process', run), patch('reels_bot.downloader.prepare_album_audio', audio):
                 album = await download(SHORT, root, cookies='/nonexistent-instagram-cookie')
             self.assertEqual(read_album(album)['audio_status'], 'ready')
             self.assertFalse((root / 'cookies.txt').exists())
@@ -222,7 +222,7 @@ class TikTokAlbumPipelineTests(unittest.IsolatedAsyncioTestCase):
                     path.write_text(json.dumps(data))
                     return path
                 store.set_auto_delete(-100, True)
-                with patch('bot.download', assets):
+                with patch('reels_bot.bot.download', assets):
                     await service.process(Job(message, [SHORT], True), bot)
                 self.assertEqual(len(bot.send_media_group.call_args.kwargs['media']), 2)
                 self.assertEqual(bot.send_media_group.call_args.kwargs['message_thread_id'], 5)
@@ -232,7 +232,7 @@ class TikTokAlbumPipelineTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(store.cached_media(-100, SHORT)[1], 'album')
                 message.delete.assert_not_awaited()
                 message.message_id = 8
-                with patch('bot.download', AsyncMock()) as get:
+                with patch('reels_bot.bot.download', AsyncMock()) as get:
                     await service.process(Job(message, [SHORT], False), bot)
                 get.assert_not_awaited()
             finally:

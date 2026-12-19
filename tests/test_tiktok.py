@@ -10,10 +10,10 @@ from yt_dlp import YoutubeDL
 from yt_dlp.extractor.tiktok import TikTokIE, TikTokVMIE
 from yt_dlp.utils import ExtractorError
 
-from bot import Job, ReelsBot
-from core import Store, extract_urls, normalize_url, only_links
-from downloader import DownloadError, MAX_BYTES, download
-from tiktok_worker import MAX_REDIRECTS, TikTokError, fetch, main, options, resolve_url, tiktok_extractor
+from reels_bot.bot import Job, ReelsBot
+from reels_bot.core import Store, extract_urls, normalize_url, only_links
+from reels_bot.downloader import DownloadError, MAX_BYTES, download
+from reels_bot.workers.tiktok import MAX_REDIRECTS, TikTokError, fetch, main, options, resolve_url, tiktok_extractor
 
 SHORT = 'https://vt.tiktok.com/ZSp1brdRy/'
 VIDEO_ID = '7698500517412097298'
@@ -233,8 +233,8 @@ class ExtractorTests(unittest.TestCase):
     def test_worker_reports_format_errors_without_raw_private_details(self):
         diagnostic = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp, patch('sys.argv', ['tiktok_worker.py', SHORT, tmp]), \
-             patch('tiktok_worker.resolve_url', return_value=VIDEO), patch('yt_dlp.YoutubeDL'), \
-             patch('tiktok_worker.fetch', side_effect=ExtractorError('Requested format is not available https://secret/private-token')), \
+             patch('reels_bot.workers.tiktok.resolve_url', return_value=VIDEO), patch('yt_dlp.YoutubeDL'), \
+             patch('reels_bot.workers.tiktok.fetch', side_effect=ExtractorError('Requested format is not available https://secret/private-token')), \
              patch('sys.stderr', diagnostic):
             self.assertEqual(main(), 1)
         self.assertIn('Requested format is not available', diagnostic.getvalue())
@@ -249,11 +249,11 @@ class TikTokDownloaderTests(unittest.IsolatedAsyncioTestCase):
                 (Path(tmp) / 'video.mp4').write_bytes(b'test video')
                 self.assertEqual(source, 'TikTok')
                 return 0
-            with patch('downloader.run_process', AsyncMock(side_effect=run)) as process:
+            with patch('reels_bot.downloader.run_process', AsyncMock(side_effect=run)) as process:
                 result = await download(SHORT, tmp, cookies='/does-not-exist/instagram.txt')
             self.assertEqual(result.name, 'video.mp4')
             args = process.call_args.args[0]
-            self.assertTrue(args[1].endswith('/tiktok_worker.py'))
+            self.assertEqual(tuple(args[1:3]), ('-m', 'reels_bot.workers.tiktok'))
             self.assertNotIn('--cookies', args)
             self.assertNotIn('--js-runtimes', args)
             self.assertFalse((Path(tmp) / 'cookies.txt').exists())
@@ -266,7 +266,7 @@ class TikTokDownloaderTests(unittest.IsolatedAsyncioTestCase):
                 async def run(*args):
                     (Path(tmp) / 'download.log').write_text(detail)
                     return 1
-                with patch('downloader.run_process', AsyncMock(side_effect=run)):
+                with patch('reels_bot.downloader.run_process', AsyncMock(side_effect=run)):
                     with self.assertRaises(DownloadError) as error:
                         await download(SHORT, tmp)
             self.assertIn(expected, str(error.exception))
@@ -283,12 +283,12 @@ class TikTokDownloaderTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     with (Path(tmp) / 'video.mp4').open('wb') as output:
                         output.truncate(size)
-                with patch('downloader.run_process', AsyncMock(return_value=0)):
+                with patch('reels_bot.downloader.run_process', AsyncMock(return_value=0)):
                     with self.assertRaises(DownloadError):
                         await download(SHORT, tmp)
 
     async def test_music_render_and_unsupported_profiles_never_start_a_process(self):
-        with tempfile.TemporaryDirectory() as tmp, patch('downloader.run_process', AsyncMock()) as process:
+        with tempfile.TemporaryDirectory() as tmp, patch('reels_bot.downloader.run_process', AsyncMock()) as process:
             for url, kwargs in ((SHORT, {'music_video': True}), ('https://www.tiktok.com/@user', {})):
                 with self.assertRaises(DownloadError):
                     await download(url, tmp, **kwargs)
@@ -331,7 +331,7 @@ class TikTokHandlerTests(unittest.IsolatedAsyncioTestCase):
             self.message.delete.assert_not_awaited()
             return SimpleNamespace(message_id=99, video=SimpleNamespace(file_id='tiktok-video-id'))
         self.bot.send_video.side_effect = send
-        with patch('bot.download', self.fake_download):
+        with patch('reels_bot.bot.download', self.fake_download):
             await self.service.process(job, self.bot)
         self.message.delete.assert_awaited_once()
         self.assertEqual(self.store.cached_media(-100, SHORT), ('tiktok-video-id', 'video'))
@@ -339,12 +339,12 @@ class TikTokHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.toggle_vote(-100, 99, 42, 0), [1, 0, 0, 0])
 
     async def test_repeated_normalized_short_url_uses_telegram_file_id(self):
-        with patch('bot.download', self.fake_download):
+        with patch('reels_bot.bot.download', self.fake_download):
             await self.service.process(Job(self.message, [SHORT], False), self.bot)
         self.message.message_id = 8
         self.message.text = SHORT + '?tracking=1'
         await self.service.receive(self.update, None)
-        with patch('bot.download', AsyncMock()) as process:
+        with patch('reels_bot.bot.download', AsyncMock()) as process:
             await self.service.process(self.service.queue.get_nowait(), self.bot)
         process.assert_not_awaited()
         self.assertEqual(self.bot.send_video.call_args.kwargs['video'], 'tiktok-video-id')
@@ -366,11 +366,11 @@ class TikTokHandlerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_download_and_send_failures_leave_source_and_do_not_mark_success(self):
         self.store.set_auto_delete(-100, True)
-        with patch('bot.download', AsyncMock(side_effect=DownloadError('TikTok unavailable'))):
+        with patch('reels_bot.bot.download', AsyncMock(side_effect=DownloadError('TikTok unavailable'))):
             with self.assertRaises(DownloadError):
                 await self.service.process(Job(self.message, [SHORT], True), self.bot)
         self.bot.send_video.side_effect = RuntimeError('Telegram failed')
-        with patch('bot.download', self.fake_download):
+        with patch('reels_bot.bot.download', self.fake_download):
             with self.assertRaises(RuntimeError):
                 await self.service.process(Job(self.message, [SHORT], True), self.bot)
         self.message.delete.assert_not_awaited()

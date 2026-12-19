@@ -5,8 +5,8 @@ import sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from download_limits import DownloadLimitExceeded, limit_worker_files, limited_ytdlp
-from downloader import MAX_BYTES
+from reels_bot.download_limits import DownloadLimitExceeded, limit_worker_files, limited_ytdlp
+from reels_bot.downloader import MAX_BYTES
 
 VK_HOSTS = {'vk.com', 'm.vk.com', 'vk.ru', 'm.vk.ru', 'vkvideo.ru', 'm.vkvideo.ru'}
 VK_PATH = re.compile(r'/(?:video|clip)(-?[1-9]\d{0,18})_([1-9]\d{0,18})/?$')

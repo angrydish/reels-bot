@@ -7,7 +7,7 @@ import httpx
 from telegram import Bot, InputFile, InputMediaPhoto
 from telegram.request import HTTPXRequest
 
-from downloader import MAX_BYTES
+from reels_bot.downloader import MAX_BYTES
 
 
 class SinkTransport(httpx.AsyncBaseTransport):

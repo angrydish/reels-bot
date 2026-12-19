@@ -5,8 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from bot import PollingRequest, ReelsBot
-from healthcheck import HealthMarker
+from reels_bot.bot import PollingRequest, ReelsBot
+from reels_bot.healthcheck import HealthMarker
 
 
 class HealthTests(unittest.TestCase):
@@ -30,7 +30,7 @@ class HealthTests(unittest.TestCase):
             self.path.write_text(content)
             self.assertFalse(self.marker.ready())
         self.marker.mark()
-        with patch('healthcheck.os.kill', side_effect=ProcessLookupError):
+        with patch('reels_bot.healthcheck.os.kill', side_effect=ProcessLookupError):
             self.assertFalse(self.marker.ready())
 
     def test_future_or_nan_timestamp_is_unhealthy(self):
@@ -65,12 +65,12 @@ class HealthTests(unittest.TestCase):
 
 class PollingHealthTests(unittest.IsolatedAsyncioTestCase):
     async def test_application_builds_with_the_instrumented_polling_request(self):
-        import bot
+        from reels_bot import bot
 
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict('os.environ', {'BOT_TOKEN': '123456:test-token', 'DATABASE_PATH': str(Path(tmp) / 'db'),
                                            'INSTAGRAM_COOKIES_FILE': '', 'ALLOWED_CHAT_IDS': ''}), \
-                 patch('bot.load_dotenv'), patch('bot.HealthMarker'), \
+                 patch('reels_bot.bot.load_dotenv'), patch('reels_bot.bot.HealthMarker'), \
                  patch('telegram.ext.Application.run_polling', autospec=True) as start:
                 bot.main()
             app = start.call_args.args[0]

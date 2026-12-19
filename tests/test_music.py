@@ -12,8 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from downloader import DownloadError, download, photo_has_music, render_files, render_music
-from instagram_worker import PhotoError, extract_music, fetch, instagram_extractor, save_audio, save_photo
+from reels_bot.downloader import DownloadError, download, photo_has_music, render_files, render_music
+from reels_bot.workers.instagram import PhotoError, extract_music, fetch, instagram_extractor, save_audio, save_photo
 
 URL = 'https://www.instagram.com/p/DfIAJ0tCJcF/'
 IMAGE = 'https://scontent.cdninstagram.com/photo.jpg'
@@ -118,7 +118,7 @@ class MusicExtractionTests(unittest.TestCase):
     def test_audio_size_is_bounded_with_and_without_header(self):
         for headers in ({'Content-Length': '8000001'}, {}):
             ydl = SimpleNamespace(urlopen=MagicMock(return_value=response(b'oversized audio', headers)))
-            with patch('instagram_worker.MAX_AUDIO_BYTES', 4):
+            with patch('reels_bot.workers.instagram.MAX_AUDIO_BYTES', 4):
                 with self.assertRaisesRegex(PhotoError, 'MUSIC_TOO_LARGE'):
                     save_audio(ydl, extract_music(product_music()), self.directory)
 
@@ -143,12 +143,12 @@ class MusicDownloadTests(unittest.IsolatedAsyncioTestCase):
             photo = Path(tmp) / 'photo.jpg'
             photo.write_bytes(b'\xff\xd8\xffphoto')
             process = SimpleNamespace(returncode=0, wait=AsyncMock(return_value=0))
-            with patch('downloader.asyncio.create_subprocess_exec', AsyncMock(return_value=process)) as create:
+            with patch('reels_bot.downloader.asyncio.create_subprocess_exec', AsyncMock(return_value=process)) as create:
                 self.assertEqual(await download(URL, tmp, music_video=True), photo)
             self.assertIn('--music-video', create.call_args.args)
 
     async def test_youtube_cannot_enter_music_mode(self):
-        with patch('downloader.run_process', AsyncMock()) as run:
+        with patch('reels_bot.downloader.run_process', AsyncMock()) as run:
             with self.assertRaises(DownloadError):
                 await download('https://www.youtube.com/shorts/BGQWPY4IigY/', '.', music_video=True)
         run.assert_not_awaited()
@@ -163,7 +163,7 @@ class MusicDownloadTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(events, ['assets finished'])
             events.append('render')
             return Path(photo).parent / 'music-video.mp4'
-        with patch('downloader.download', assets), patch('downloader.render_files', render):
+        with patch('reels_bot.downloader.download', assets), patch('reels_bot.downloader.render_files', render):
             await render_music(URL, '/unused')
         self.assertEqual(events, ['assets finished', 'render'])
 
@@ -174,7 +174,7 @@ class MusicDownloadTests(unittest.IsolatedAsyncioTestCase):
             audio.write_bytes(b'audio')
             for duration in (-1, float('nan'), float('inf')):
                 metadata.write_text(json.dumps({'start': 0, 'duration': duration}))
-                with patch('downloader.run_process', AsyncMock()) as run:
+                with patch('reels_bot.downloader.run_process', AsyncMock()) as run:
                     with self.assertRaises(DownloadError):
                         await render_files(photo, audio, metadata)
                 run.assert_not_awaited()
@@ -185,7 +185,7 @@ class MusicDownloadTests(unittest.IsolatedAsyncioTestCase):
             photo.write_bytes(b'photo')
             audio.write_bytes(b'audio')
             metadata.write_text('{"start": 0, "duration": 1}')
-            with patch('downloader.run_process', AsyncMock(side_effect=asyncio.CancelledError)):
+            with patch('reels_bot.downloader.run_process', AsyncMock(side_effect=asyncio.CancelledError)):
                 with self.assertRaises(asyncio.CancelledError):
                     await render_files(photo, audio, metadata)
 

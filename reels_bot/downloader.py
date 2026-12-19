@@ -11,9 +11,9 @@ import stat
 import sys
 from pathlib import Path
 
-from core import normalize_url
-from download_limits import (MAX_LOG_BYTES, MAX_MEDIA_BYTES, MAX_WORKSPACE_BYTES,
-                             MAX_WORKSPACE_ENTRIES, MIN_FREE_BYTES, DownloadLimitExceeded)
+from reels_bot.core import normalize_url
+from reels_bot.download_limits import (MAX_LOG_BYTES, MAX_MEDIA_BYTES, MAX_WORKSPACE_BYTES,
+                                       MAX_WORKSPACE_ENTRIES, MIN_FREE_BYTES, DownloadLimitExceeded)
 
 MAX_BYTES = MAX_MEDIA_BYTES
 MAX_PHOTO_BYTES = 10_000_000
@@ -299,7 +299,7 @@ async def download(url, directory, cookies=None, timeout=150, *, music_video=Fal
         check_workspace(directory)
     except DownloadLimitExceeded as exc:
         raise DownloadError(failure_message(source, str(exc))) from None
-    args = [sys.executable, str(Path(__file__).with_name('youtube_worker.py')), '--ignore-config', '--no-cache-dir',
+    args = [sys.executable, '-m', 'reels_bot.workers.youtube', '--ignore-config', '--no-cache-dir',
              '--no-playlist', '--playlist-items', '1', '--no-progress', '--quiet',
              '--socket-timeout', '20', '--retries', '1', '--extractor-retries', '1',
              '--concurrent-fragments', '1', '--buffer-size', '64K', '--no-resize-buffer',
@@ -315,12 +315,12 @@ async def download(url, directory, cookies=None, timeout=150, *, music_video=Fal
                   '--postprocessor-args', 'ffmpeg_i:-protocol_whitelist file,pipe -threads 1']
     elif instagram:
         # yt-dlp stays out of the long-lived Telegram process, including for photos.
-        args = [sys.executable, str(Path(__file__).with_name('instagram_worker.py')),
+        args = [sys.executable, '-m', 'reels_bot.workers.instagram',
                  canonical, str(directory)]
         if music_video:
             args += ['--music-video']
     else:
-        args = [sys.executable, str(Path(__file__).with_name('tiktok_worker.py')), canonical, str(directory)]
+        args = [sys.executable, '-m', 'reels_bot.workers.tiktok', canonical, str(directory)]
     if cookies and instagram:
         cookie_copy = Path(directory) / 'cookies.txt'
         with Path(cookies).open('rb') as stream:
