@@ -59,7 +59,7 @@ cd /opt/reels-bot
 
 **Ветка → PR с CI → squash merge в main → версия / тег / GitHub Release / private GHCR → SSH → VPS → проверка запуска.**
 
-- CI проверяет рабочие ветки и pull request. После merge в `main` отдельный `Release and deploy` проверяет происхождение commit из PR, версию/changelog, собирает и тестирует образ, публикует релиз и запускает deployment. На PR нет публикации и серверных secrets. Прямой push в `main` запрещён защитой ветки и дополнительно не принимается release workflow.
+- CI проверяет pull request в `main` и поддерживает ручной запуск на рабочей ветке. После merge в `main` отдельный `Release and deploy` проверяет происхождение commit из PR, версию/changelog, собирает и тестирует все образы, публикует релиз и при включённом автодеплое запускает deployment. На PR нет публикации и серверных secrets. Прямой push в `main` запрещён защитой ветки и дополнительно не принимается release workflow.
 - Сборка выполняется **на GitHub**, не на VPS. Тесты идут при 1 CPU / 384 МиБ, без сети, с read-only rootfs; есть настоящие FFmpeg-проверки и отдельный Docker smoke-тест деплоя/отката в одноразовом проекте.
 - Публикуется тот же образ, который проверен перед push. На VPS передаётся неизменяемый `ghcr.io/angrydish/reels-bot@sha256:…`, не `latest`. Приватность пакета проверяется до и после публикации.
 - Каждая версия имеет Git-тег `vX.Y.Z`, соответствующий GHCR tag и OCI labels с точным commit и URL GitHub Release. В релизе есть changelog, `release.json`, установочный комплект без секретов и SHA256-суммы. Повторный выпуск не перезаписывает существующий образ, тег или файлы. Порядок разработки и восстановления: [CONTRIBUTING.md](CONTRIBUTING.md).

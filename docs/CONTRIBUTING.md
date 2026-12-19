@@ -3,7 +3,7 @@
 ## Рабочий цикл
 
 ```text
-feat/* или fix/* → push → CI → pull request → обязательные проверки
+feat/* или fix/* → push → pull request → обязательные проверки CI
                                               ↓ squash merge
                                              main
                                               ↓
@@ -66,7 +66,14 @@ docker run --rm --network none --memory=384m --cpus=1 --pids-limit=64 \
 python3 tests/deploy_smoke.py reels-bot:ci
 ```
 
-Push ветки и открытие PR запускают CI без публикации пакета и без серверных secrets. Для merge обязательны `PR policy` и `Tests (1 CPU, 384 MiB)`, актуальная база `main` и закрытые обсуждения. Используется только **Squash and merge**: один PR — один коммит в `main`. После merge рабочая ветка удаляется автоматически.
+CI запускается при открытии и обновлении PR в `main`, без дублирующего запуска на push. До открытия PR полный прогон можно запустить вручную через Actions → CI → Run workflow на своей ветке. На PR нет публикации пакета и серверных secrets. Для merge обязательны `PR policy` и `Tests (1 CPU, 384 MiB)`, актуальная база `main` и закрытые обсуждения. Используется только **Squash and merge**: один PR — один коммит в `main`. После merge рабочая ветка удаляется автоматически.
+
+`PR policy` всегда проверяет версию, историю, секреты и workflow. `tools/ci_scope.py` сравнивает итоговое дерево с базой PR: только документация и метаданные выпуска не требуют Docker; изменения Web и Caddy выбирают соответствующие проверки. Остальные пути запускают полный набор. Независимые задания идут параллельно, а итоговый `Tests (1 CPU, 384 MiB)` сверяет их результаты с планом. Браузерный тест запускает собранный Web с тестовыми ответами API, проверяя звук, предзагрузку, историю и просмотр при свайпе. Для локального запуска нужны Node.js ≥20, Chromium и Web в режиме demo:
+
+```bash
+npm ci --prefix tests/browser --ignore-scripts
+CHROME_BIN="$(command -v google-chrome)" WEB_ORIGIN=http://127.0.0.1:27341 node tests/browser/feed.cjs
+```
 
 ## 4. Что происходит после merge
 

@@ -2,24 +2,14 @@
 set -euo pipefail
 version=$(cat VERSION)
 image="ghcr.io/angrydish/reels-bot:v${version}"
-publish=${1:-}
-for part in web caddy; do
+parts=(web caddy)
+if [[ $# != 0 ]]; then
+  [[ $1 == verify && ( ${2:-} == web || ${2:-} == caddy ) ]] || exit 2
+  parts=("$2")
+fi
+for part in "${parts[@]}"; do
   tag="$image-$part"
-  existing=''
-  if [[ "$publish" == publish ]]; then
-    existing=$(python3 - "$part" <<'PY'
-import os, sys
-from tools.release import registry_image
-print(registry_image(open('VERSION').read().strip(), os.environ['REGISTRY_ACTOR'],
-                     os.environ['REGISTRY_TOKEN'], component=sys.argv[1]))
-PY
-)
-  fi
-  if [[ -n "$existing" ]]; then
-    DOCKER_CONFIG="$REGISTRY_CONFIG" docker pull "$existing"
-    docker tag "$existing" "$tag"
-    test "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$tag")" = "$GITHUB_SHA"
-  else
+  if [[ $# == 0 ]]; then
     docker build --label "org.opencontainers.image.revision=${GITHUB_SHA:-local}" \
       --label "io.vidik.component=$part" --label "io.vidik.version=$version" -t "$tag" "$part"
   fi
@@ -30,9 +20,6 @@ PY
   else
     docker run --rm --network none -e DUCKDNS_NAME=sample -e DUCKDNS_API_TOKEN=placeholder \
       "$tag" caddy validate --config /etc/caddy/Caddyfile
-  fi
-  if [[ "$publish" == publish && -z "$existing" ]]; then
-    DOCKER_CONFIG="$REGISTRY_CONFIG" docker push "$tag"
   fi
 done
 fixture=$(mktemp -d)
