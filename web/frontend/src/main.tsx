@@ -171,7 +171,12 @@ function Card({post, active, preload, ready, sound, actions, progress}: {
         // A WebView may allow silent autoplay only. Keep the saved volume intact.
         el.muted=true
         setAutoMuted(true)
-        try { await el.play(); return } catch { /* Show the manual control below. */ }
+        try { await el.play(); return } catch {
+          if (id!==attempt.current) return
+          // A manual Play gesture can start directly with sound.
+          el.muted=false
+          setAutoMuted(false)
+        }
       }
       if (id===attempt.current) setPlayback('paused')
     }
@@ -202,14 +207,24 @@ function Card({post, active, preload, ready, sound, actions, progress}: {
     setDuration(el.duration || 0)
     setFailed(!!el.error)
   },[src,active])
+  function restoreSound() {
+    // Unmute synchronously inside the gesture, before React's next render.
+    const el = media.current!
+    ++attempt.current
+    el.muted=false
+    setAutoMuted(false)
+    if (el.paused) void play()
+  }
   function toggle() {
+    if (autoMuted && !failed) { restoreSound(); return }
     if (!src || (playback==='loading' && !failed)) return
     if (failed) { setFailed(false); media.current?.load() }
     if (media.current?.paused) void play()
     else media.current?.pause()
   }
   const volume = autoMuted ? {...sound, muted:true, change:(value:number)=>{
-    setAutoMuted(false)
+    if (value>0) restoreSound()
+    else setAutoMuted(false)
     sound.change(value)
   }} : sound
   const loading = src ? playback==='loading' : album && !photoReady
@@ -238,7 +253,10 @@ function Card({post, active, preload, ready, sound, actions, progress}: {
           }} onLoad={()=>{if(i===slide) setLoadedPhoto(src)}} onError={()=>{if(i===slide) setFailed(true)}}/>}
       </button>)}
     </div>}
-    {!album && <button className="surface" onClick={toggle} aria-label={playback==='playing' ? 'Пауза' : 'Смотреть'} />}
+    {!album && <button className="surface" onClick={toggle}
+      aria-label={autoMuted ? 'Коснись видео для звука' : playback==='playing' ? 'Пауза' : 'Смотреть'} />}
+    {active && autoMuted && playback==='playing' && !failed &&
+      <button className="soundPrompt" onClick={restoreSound}>Коснись для звука</button>}
     {post.link && (failed || file?.large) ? <a className="play" href={post.link}>Открыть оригинал</a> :
     active && loading && !failed ? <span className="play buffering" role="status" aria-label="Загрузка медиа"/> :
     src && (playback==='paused' || failed) && <button className="play" onClick={toggle} aria-label="Воспроизвести">

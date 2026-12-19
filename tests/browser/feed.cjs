@@ -21,7 +21,7 @@ async function check(browser) {
   await page.addInitScript(()=>{
     const play = HTMLMediaElement.prototype.play
     HTMLMediaElement.prototype.play = function() {
-      if (this.src.includes('clip=1') && !this.muted)
+      if ((this.src.includes('clip=1') || (this.src.includes('clip=0') && sessionStorage.blockStart)) && !this.muted)
         return Promise.reject(new DOMException('Gesture required','NotAllowedError'))
       return play.call(this)
     }
@@ -117,6 +117,7 @@ async function check(browser) {
   await page.getByText('Профиль').tap()
   await page.getByText('История просмотров · 1').waitFor()
   assert.equal(feeds.at(-1),'history')
+  await page.evaluate(()=>{sessionStorage.blockStart='1'})
   rejectLogin=true
   await page.reload()
   await page.getByText(/Данные запуска устарели/).waitFor()
@@ -127,6 +128,17 @@ async function check(browser) {
   await page.getByText('Повторить').click()
   await page.locator('.feed').waitFor()
   await page.waitForFunction(()=>document.querySelector('video')?.volume===.37)
+  await first.getByText('Коснись для звука').waitFor()
+  await first.locator('.surface').tap()
+  await page.waitForFunction(()=>{
+    const el=document.querySelector('video')
+    return !el.muted && !el.paused && el.volume===.37 && el.currentTime>0
+  })
+  await first.getByLabel('Выключить звук').tap()
+  await first.locator('.surface').tap()
+  await page.waitForFunction(()=>document.querySelector('video').paused)
+  assert(await first.locator('video').evaluate(el=>el.muted))
+  assert.equal(await first.locator('.soundPrompt').count(),0)
   await page.waitForFunction(()=>!!document.querySelectorAll('video')[1]?.error)
   failPreload=false
   await page.locator('.feed').evaluate(el=>el.scrollTop=el.clientHeight)
