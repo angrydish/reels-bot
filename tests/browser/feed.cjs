@@ -15,7 +15,18 @@ async function check(browser) {
     files:[{src:`/ride.mp4?clip=${i}`, kind:'video'}],
   }))
   const origin = process.env.WEB_ORIGIN
-  await page.route('**/*', route => {
+  let failPreload=false
+  let releaseMedia
+  const delayed = new Promise(resolve=>{ releaseMedia=resolve })
+  await page.addInitScript(()=>{
+    const play = HTMLMediaElement.prototype.play
+    HTMLMediaElement.prototype.play = function() {
+      if (this.src.includes('clip=1') && !this.muted)
+        return Promise.reject(new DOMException('Gesture required','NotAllowedError'))
+      return play.call(this)
+    }
+  })
+  await page.route('**/*', async route => {
     const url = new URL(route.request().url())
     if (url.origin !== origin) { external.push(url.origin); return route.abort() }
     if (url.pathname.startsWith('/telegram-web-app.')) {
@@ -24,6 +35,13 @@ async function check(browser) {
     }
     const reply = json => route.fulfill({json})
     switch (url.pathname) {
+      case '/ride.mp4':
+        if (url.searchParams.get('clip')==='0') await delayed
+        if (failPreload && url.searchParams.get('clip')==='1')
+          return route.fulfill({status:503,body:''})
+        return route.continue()
+      case '/slide.svg':
+        return route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"/>'})
       case '/health': return ++health===1 ? route.abort() : reply({mode:'live'})
       case '/api/session':
         logins++
@@ -45,6 +63,10 @@ async function check(browser) {
   })
   await page.goto(origin+'/#tgWebAppData=test-only')
   await page.locator('#boot').waitFor()
+  await page.getByLabel('Загрузка медиа').waitFor()
+  assert.equal(await page.getByLabel('Воспроизвести',{exact:true}).count(),0)
+  await page.locator('article').first().locator('.surface').tap()
+  releaseMedia()
   await page.waitForFunction(()=>document.querySelectorAll('video')[1]?.buffered.length &&
     document.querySelectorAll('video')[2]?.buffered.length)
   assert.equal(feeds[0], 'personal')
@@ -82,6 +104,16 @@ async function check(browser) {
   await page.locator('.feed').evaluate(el=>el.scrollTop=el.clientHeight)
   await page.waitForFunction(el=>el.isConnected && el.currentTime>.2, next)
   assert.equal(await next.evaluate(el=>el.volume),.37)
+  assert(await next.evaluate(el=>el.muted && !el.paused))
+  await page.locator('article').nth(1).getByLabel('Включить звук').tap()
+  assert(await next.evaluate(el=>!el.muted && el.volume===.37))
+  await next.evaluate(el=>{el.currentTime=el.duration*.7})
+  await page.waitForFunction(el=>!el.seeking && el.currentTime>1,next)
+  await page.locator('.feed').evaluate(el=>el.scrollTop=0)
+  await page.waitForFunction(el=>!el.paused && el.currentTime<1,current)
+  await page.locator('.feed').evaluate(el=>el.scrollTop=el.clientHeight)
+  await page.waitForFunction(el=>!el.paused && !el.seeking && el.currentTime<1,next)
+  assert(writes.every(url=>!url.searchParams.has('seconds')))
   await page.getByText('Профиль').tap()
   await page.getByText('История просмотров · 1').waitFor()
   assert.equal(feeds.at(-1),'history')
@@ -90,9 +122,20 @@ async function check(browser) {
   await page.getByText(/Данные запуска устарели/).waitFor()
   assert.equal(logins,2)
   rejectLogin=false
+  failPreload=true
+  posts[2].files=Array.from({length:15},(_,i)=>({src:`/slide.svg?i=${i}`,kind:'photo'}))
   await page.getByText('Повторить').click()
   await page.locator('.feed').waitFor()
   await page.waitForFunction(()=>document.querySelector('video')?.volume===.37)
+  await page.waitForFunction(()=>!!document.querySelectorAll('video')[1]?.error)
+  failPreload=false
+  await page.locator('.feed').evaluate(el=>el.scrollTop=el.clientHeight)
+  await page.waitForFunction(()=>document.querySelectorAll('article')[1].querySelector('video').currentTime>.1)
+  await page.locator('.feed').evaluate(el=>el.scrollTop=2*el.clientHeight)
+  const album = page.locator('article').nth(2)
+  await album.locator('img').first().waitFor()
+  await album.getByLabel('Загрузка медиа').waitFor({state:'hidden'})
+  assert.equal(await album.locator('.play').count(),0)
   blockSdk=true
   await page.reload()
   await page.getByText(/Не удалось загрузить библиотеку Telegram/).waitFor()

@@ -207,14 +207,15 @@ class API(unittest.TestCase):
     def test_private_progress_and_history(self):
         self.login()
         def watch(pid, watched=True):
-            return self.client.post(f'/api/posts/{pid}/progress?watched={watched}&seconds=4.5')
+            return self.client.post(f'/api/posts/{pid}/progress?watched={watched}')
         self.assertEqual(watch(2).status_code,404)
         watch(3).raise_for_status()
         watch(3,False).raise_for_status()
         page = self.client.get('/api/feed?sort=personal').json()
         self.assertEqual(page['unseen'],1)
         self.assertEqual([p['id'] for p in page['posts']],[1,3])
-        self.assertEqual(page['posts'][1]['seconds'],4.5)
+        self.assertNotIn('seconds',page['posts'][1])
+        self.assertTrue(page['posts'][1]['watched'])
         watch(1,False).raise_for_status()
         self.db.execute('update publications set published=1')
         self.assertEqual(self.client.get('/api/stats?days=7').json()['watched'],1)
@@ -222,7 +223,7 @@ class API(unittest.TestCase):
         self.login(5)
         self.assertFalse(self.client.get('/api/feed?sort=history').json()['posts'])
         self.assertEqual(self.client.get('/api/feed?sort=personal').json()['unseen'],2)
-        self.assertEqual(self.client.get('/api/feed').json()['posts'][0]['seconds'],0)
+        self.assertNotIn('seconds',self.client.get('/api/feed').json()['posts'][0])
 
     def test_personal_cursor_survives_swipes(self):
         self.login()

@@ -48,7 +48,7 @@ def page(db, chats, uid, sort, offset, days, cursor='', mt=False, disk=None):
         args = (*args, start, bucket, key, last)
         order, offset = 'bucket,ordering,id', 0
     limit = 1 if sort == 'random' else 20
-    rows = db.execute(f'''SELECT * FROM (SELECT p.*, h.seconds, h.watched, b.user IS NOT NULL saved, count(v.user) score,
+    rows = db.execute(f'''SELECT * FROM (SELECT p.*, h.watched, b.user IS NOT NULL saved, count(v.user) score,
         max(CASE WHEN v.user=? THEN v.reaction ELSE -1 END) vote,
         count(CASE WHEN v.reaction=0 THEN 1 END) r0, count(CASE WHEN v.reaction=1 THEN 1 END) r1,
         count(CASE WHEN v.reaction=2 THEN 1 END) r2, count(CASE WHEN v.reaction=3 THEN 1 END) r3
@@ -67,7 +67,7 @@ def page(db, chats, uid, sort, offset, days, cursor='', mt=False, disk=None):
         chat = str(row['chat'])
         link = f"https://t.me/c/{chat[4:]}/{row['message']}" if chat.startswith('-100') else row['url']
         posts.append(dict(id=pid, author=row['author'], authorId=row['author_id'],
-                          seconds=row['seconds'] or 0, watched=row['watched'] is not None,
+                          watched=row['watched'] is not None,
                           chat=dict(id=chat, name=row['chat_title'] or 'Группа'), title=row['platform'],
                           link=link, files=files, score=row['score'], saved=bool(row['saved']),
                           vote=row['vote'], votes=[row[f'r{i}'] for i in range(4)]))
