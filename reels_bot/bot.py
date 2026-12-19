@@ -17,14 +17,15 @@ from telegram.ext import (AIORateLimiter, Application, CallbackQueryHandler,
 from telegram.request import HTTPXRequest
 
 from reels_bot.core import REACTIONS, Store, extract_urls, only_links
-from reels_bot.downloader import MAX_ALBUM_ITEMS, DownloadError, download, photo_has_music, read_album, render_music
+from reels_bot.downloader import (MAX_ALBUM_ITEMS, DownloadError, download, photo_has_music,
+                                  read_album, render_files, render_music)
 from reels_bot.healthcheck import HealthMarker
 from reels_bot.publications import Publications, attachment, rich_files
 from reels_bot.vk_bridge import VKBridge, VKConfig, VKJob
 
 LOG = logging.getLogger('reels_bot')
 HELP = ('Кидай ссылку на Instagram, kkinstagram.com, YouTube Shorts или TikTok — пришлю видео сюда.\n'
-        'Фото Instagram с музыкой автоматически соберу в видео до 30 секунд. Без музыки пришлю фото.\n'
+        'Фото с музыкой автоматически соберу в видео до 30 секунд. Без музыки пришлю фото.\n'
         'Карусели Instagram и TikTok пришлю одним сообщением со слайдами, музыкой и реакциями.\n'
         'Под роликом реакции: одна на человека. Повторное нажатие снимает голос.\n\n'
         '/autodelete on - удалять сообщения, состоящие только из ссылок\n'
@@ -323,7 +324,7 @@ class ReelsBot:
                         continue
                     kind = 'photo' if media.suffix in ('.jpg', '.png') else 'video'
                     music = kind == 'photo' and photo_has_music(media)
-                    if music and await self.auto_music(bot, message, url, author):
+                    if music and await self.auto_music(bot, message, url, author, media):
                         has_photo = True
                         continue
                     with media.open('rb') as stream:
@@ -550,9 +551,9 @@ class ReelsBot:
             except TelegramError:
                 LOG.warning('Could not remove completed music button')
 
-    async def auto_music(self, bot, message, url, author):
+    async def auto_music(self, bot, message, url, author, photo=None):
         try:
-            sent = await self.music_video(bot, message, url, author)
+            sent = await self.music_video(bot, message, url, author, photo)
         except DownloadError:
             return False
         self.store.register(message.chat_id, sent.message_id)
@@ -560,7 +561,7 @@ class ReelsBot:
         self.publications.save(message, sent.message_id, url, author, [attachment(sent, 'video')])
         return True
 
-    async def music_video(self, bot, message, url, author):
+    async def music_video(self, bot, message, url, author, photo=None):
         chat = message.chat_id
         cache_key = url + '#music-video'
         cached = self.store.cached_media(chat, cache_key)
@@ -574,7 +575,10 @@ class ReelsBot:
                 self.store.forget_cached_media(chat, cache_key)
         if sent is None:
             with TemporaryDirectory(prefix='reels-music-') as tmp:
-                video = await render_music(url, tmp, self.cookies)
+                if photo and (photo.parent / 'audio.bin').is_file():
+                    video = await render_files(photo, photo.parent / 'audio.bin', photo.parent / 'music.json')
+                else:
+                    video = await render_music(url, tmp, self.cookies)
                 with video.open('rb') as stream:
                     upload = InputFile(stream, filename='photo-music.mp4', read_file_handle=False)
                     sent = await self.send_media(bot, message, upload, 'video', author, music_video=True)

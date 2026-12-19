@@ -135,7 +135,7 @@ class TikTokAlbumTests(unittest.TestCase):
         self.assertFalse((self.root / 'album.json').exists())
 
     def test_count_and_total_size_limits_do_not_truncate_the_album(self):
-        for count, diagnostic in ((0, 'ALBUM_UNAVAILABLE'), (1, 'ALBUM_UNAVAILABLE'), (21, 'ALBUM_TOO_MANY')):
+        for count, diagnostic in ((0, 'ALBUM_UNAVAILABLE'), (21, 'ALBUM_TOO_MANY')):
             client = self.client(raw_post(count=count))
             with self.assertRaisesRegex(TikTokError, diagnostic):
                 fetch(client, PHOTO, self.root)
@@ -241,3 +241,39 @@ class TikTokAlbumPipelineTests(unittest.IsolatedAsyncioTestCase):
                 get.assert_not_awaited()
             finally:
                 store.close()
+
+    async def test_one_photo_without_track_returns_plain_photo(self):
+        async def run(args, diagnostics, timeout, source):
+            fetch(album_client(raw_post(count=1, music=False)), PHOTO, diagnostics.parent)
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp, patch('reels_bot.downloader.run_process', run):
+            photo = await download(SHORT, tmp)
+            self.assertEqual(photo.read_bytes(), JPEG)
+            self.assertFalse(json.loads((photo.parent / 'photo_music.json').read_text())['available'])
+
+    async def test_one_photo_uses_original_track_without_second_download(self):
+        async def run(args, diagnostics, timeout, source):
+            fetch(album_client(raw_post(count=1)), PHOTO, diagnostics.parent)
+            return 0
+
+        async def render(photo, audio, metadata):
+            self.assertEqual(photo.read_bytes(), JPEG)
+            self.assertEqual(audio.read_bytes(), b'audio')
+            self.assertLessEqual(json.loads(metadata.read_text())['duration'], 30)
+            output = photo.parent / 'music-video.mp4'
+            output.write_bytes(b'video')
+            return output
+
+        store = Store(':memory:')
+        self.addCleanup(store.close)
+        bot = SimpleNamespace(send_video=AsyncMock(return_value=SimpleNamespace(
+            message_id=100, video=SimpleNamespace(file_id='clip'))))
+        message = SimpleNamespace(chat_id=-100, message_id=7, message_thread_id=None,
+            from_user=SimpleNamespace(full_name='Автор'), sender_chat=None, delete=AsyncMock())
+        with patch('reels_bot.downloader.run_process', AsyncMock(side_effect=run)) as worker, \
+             patch('reels_bot.bot.render_files', render):
+            await ReelsBot(store).process(Job(message, [SHORT], True), bot)
+        worker.assert_awaited_once()
+        bot.send_video.assert_awaited_once()
+        self.assertEqual(store.sent_kind(-100, 7, SHORT), 'music')

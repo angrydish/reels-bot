@@ -153,7 +153,7 @@ def save_asset(ydl, urls, directory, stem, *, audio=False):
 
 def fetch_album(ydl, info, directory):
     images = info.get('_tiktok_images')
-    if not isinstance(images, list) or len(images) < 2:
+    if not isinstance(images, list) or not images:
         raise TikTokError('ALBUM_UNAVAILABLE')
     if len(images) > MAX_ALBUM_ITEMS:
         raise TikTokError('ALBUM_TOO_MANY')
@@ -181,6 +181,10 @@ def fetch_album(ydl, info, directory):
             status = 'pending'
         except (TikTokError, OSError, TypeError, ValueError):
             (Path(directory) / 'audio.bin').unlink(missing_ok=True)
+    if len(items) == 1:
+        path.rename(path.with_name('photo' + path.suffix))
+        (Path(directory) / 'photo_music.json').write_text(json.dumps({'available': status != 'none'}))
+        return
     (Path(directory) / 'album.json').write_text(json.dumps({'items': items, 'audio_status': status}))
 
 

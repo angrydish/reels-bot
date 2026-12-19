@@ -358,7 +358,8 @@ async def download(url, directory, cookies=None, timeout=150, *, music_video=Fal
             album.write_text(json.dumps(manifest))
         return album
     video = Path(directory) / 'video.mp4'
-    if instagram and returncode == 0 and not video.exists():
+    if not youtube and returncode == 0 and not video.exists() and (
+            instagram or (Path(directory) / 'photo_music.json').is_file()):
         for name in ('photo.jpg', 'photo.png', 'photo.webp', 'photo.avif'):
             photo = Path(directory) / name
             if photo.exists() and 0 < photo.stat().st_size <= MAX_PHOTO_BYTES:
@@ -437,7 +438,11 @@ async def prepare_album_audio(directory):
 
 
 async def render_music(url, directory, cookies=None):
-    photo = await download(url, directory, cookies, music_video=True)
+    # Instagram needs a fresh extractor pass for the signed audio address.
+    instagram = (normalize_url(url) or '').startswith('https://www.instagram.com/')
+    photo = await download(url, directory, cookies, music_video=instagram)
+    if photo.suffix not in ('.jpg', '.png'):
+        raise DownloadError('Фотография с музыкой больше недоступна.')
     return await render_files(photo, Path(directory) / 'audio.bin', Path(directory) / 'music.json')
 
 
