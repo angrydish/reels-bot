@@ -73,3 +73,5 @@ jobs:
       - uses: ./.github/actions/test-image
         with:
           image: reels-bot:ci
+      - name: Build and verify optional Mini App
+        run: bash tools/miniapp.sh

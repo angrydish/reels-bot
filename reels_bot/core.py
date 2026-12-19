@@ -132,6 +132,7 @@ class Store:
         if not self.db.execute('SELECT 1 FROM videos WHERE chat=? AND message=?', (chat, message)).fetchone():
             return None
         with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
             row = self.db.execute('SELECT reaction FROM votes WHERE chat=? AND message=? AND user=?',
                                   (chat, message, user)).fetchone()
             if row and row[0] == reaction:

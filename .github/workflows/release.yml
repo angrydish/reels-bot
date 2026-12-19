@@ -48,7 +48,7 @@ jobs:
     name: Publish versioned release
     needs: eligibility
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 40
     permissions:
       contents: write
       pull-requests: read
@@ -105,6 +105,8 @@ jobs:
       - uses: ./.github/actions/test-image
         with:
           image: ${{ env.IMAGE }}
+      - name: Test and publish versioned Mini App images
+        run: bash tools/miniapp.sh publish
       - name: Push the tested image and publish the complete release
         id: release
         env:

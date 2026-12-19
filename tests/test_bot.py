@@ -420,6 +420,29 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.db.execute('SELECT author_id,message FROM publications ORDER BY id').fetchall(),
                          [(42, 99), (42, 101)])
 
+    async def test_new_web_vote_during_keyboard_edit_stays_queued(self):
+        service = ReelsBot(self.store, vidik_chats=[-100])
+        self.store.register(-100, 99)
+        db = self.store.db
+        with db:
+            db.execute('INSERT INTO keyboard_updates VALUES (-100,99,1)')
+        self.store.toggle_vote(-100, 99, 42, 0)
+
+        async def change_vote(**kwargs):
+            self.assertEqual(kwargs['reply_markup'].inline_keyboard[0][0].text, '🔥 1')
+            self.store.toggle_vote(-100, 99, 42, 1)
+            with db:
+                db.execute('UPDATE keyboard_updates SET revision=2')
+
+        self.bot.edit_message_reply_markup.side_effect = change_vote
+        await service.sync_keyboard(self.bot)
+        self.assertEqual(db.execute('SELECT revision FROM keyboard_updates').fetchone(), (2,))
+        self.bot.edit_message_reply_markup.side_effect = None
+        await service.sync_keyboard(self.bot)
+        markup = self.bot.edit_message_reply_markup.call_args.kwargs['reply_markup']
+        self.assertEqual(markup.inline_keyboard[0][1].text, '😂 1')
+        self.assertIsNone(db.execute('SELECT revision FROM keyboard_updates').fetchone())
+
     @patch('reels_bot.bot.render_music', AsyncMock(side_effect=DownloadError('unavailable')))
     async def test_music_button_allows_retry_after_failed_automatic_render(self):
         async def photo_download(url, directory, cookies):

@@ -1,0 +1,47 @@
+name: vidik-preview
+services:
+  web:
+    profiles: [miniapp]
+    image: vidik-web:preview
+    build: ./web
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 192m
+    cpus: 0.5
+    pids_limit: 32
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 20s
+      timeout: 4s
+      start_period: 10s
+    logging: &logs
+      driver: json-file
+      options: {max-size: 2m, max-file: "2"}
+  caddy:
+    profiles: [miniapp]
+    image: vidik-caddy:preview
+    build: ./caddy
+    restart: unless-stopped
+    depends_on:
+      web:
+        condition: service_healthy
+    environment:
+      DUCKDNS_NAME: ${DUCKDNS_NAME:?Set the parent label only}
+    secrets: [duckdns]
+    ports:
+      - "27341:443/tcp"
+    volumes:
+      - certificates:/data
+      - config:/config
+    mem_limit: 64m
+    cpus: 0.25
+    pids_limit: 32
+    logging: *logs
+secrets:
+  duckdns:
+    file: ./secrets/duckdns
+volumes:
+  certificates:
+  config:

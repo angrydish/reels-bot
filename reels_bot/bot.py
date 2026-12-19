@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3
 from dataclasses import dataclass
 from contextlib import ExitStack
 from pathlib import Path
@@ -116,7 +117,7 @@ class ReelsBot:
         self.store = store
         self.allowed_chats = set(allowed_chats)
         groups = {c for c in vidik_chats if c < 0 and (not self.allowed_chats or c in self.allowed_chats)}
-        self.publications = Publications(store.db if groups else None, groups)
+        self.publications = Publications(store.db if store else None, groups)
         self.cookies = cookies
         self.health = health
         self.queue = asyncio.Queue(maxsize=5)
@@ -635,6 +636,36 @@ class ReelsBot:
                 if 'message is not modified' not in str(exc).lower():
                     raise
 
+    async def sync_keyboard(self, bot):
+        # Coalesce web votes; serialize edits with Telegram callbacks. A later
+        # revision arriving during the network request must remain queued.
+        db = self.store.db
+        chats = tuple(self.publications.chats)
+        row = db.execute(f'''SELECT chat,message,revision FROM keyboard_updates
+            WHERE chat IN ({','.join('?' for _ in chats)}) ORDER BY rowid LIMIT 1''', chats).fetchone()
+        if not row:
+            return
+        chat, mid, revision = row
+        async with self.reaction_lock:
+            action = self.store.music_action(chat, mid)
+            markup = keyboard(self.store.counts(chat, mid), music=bool(action and action[2] is None))
+            try:
+                await bot.edit_message_reply_markup(chat_id=chat, message_id=mid, reply_markup=markup)
+            except BadRequest:
+                # Already current or no longer editable.
+                pass
+            with db:
+                db.execute('DELETE FROM keyboard_updates WHERE chat=? AND message=? AND revision=?', row)
+
+    async def keyboard_worker(self, bot):
+        while True:
+            await asyncio.sleep(1)
+            try:
+                await self.sync_keyboard(bot)
+            except (TelegramError, sqlite3.Error):
+                LOG.warning('Could not synchronize reaction keyboard')
+                await asyncio.sleep(5)
+
     async def initialize(self, app):
         await app.bot.set_my_commands([BotCommand('start', 'Как пользоваться'),
                                        BotCommand('status', 'Состояние бота'),
@@ -642,6 +673,8 @@ class ReelsBot:
                                        BotCommand('vk_link', 'Привязать ВК к этому чату (админ)'),
                                        BotCommand('vk_links', 'Связи ВК с этим чатом (админ)')])
         self.workers = [asyncio.create_task(self.worker(app))]
+        if self.publications.chats:
+            self.workers.append(asyncio.create_task(self.keyboard_worker(app.bot)))
         if self.bridge:
             self.bridge.pump()
             self.bridge_task = asyncio.create_task(self.bridge.run())
