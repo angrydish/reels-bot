@@ -28,6 +28,14 @@ header button { height: 44px; opacity: .68; position: relative; }
 header button[aria-pressed=true] { opacity: 1; }
 header button[aria-pressed=true]::after { content:''; position:absolute; bottom:0; width:20px; height:3px; border-radius:4px; background:var(--accent); }
 header button:last-child { width: 44px; opacity: 1; }
+header.personal { left: 31%; font-size: clamp(12px,3.35vw,15px); justify-content: space-between; white-space: nowrap; }
+header.personal sup { color: var(--accent); margin-left: 3px; font-size: 10px; align-self: flex-start; margin-top: 9px; }
+header.personal button:last-child { width: 34px; }
+.scope.onFeed:has(~ header.personal) { max-width: calc(31% - 16px); }
+@media (max-width: 359px) {
+  .scope.onFeed:has(~ header.personal) { max-width: 64px; }
+  header.personal { left: 80px; }
+}
 em { left: 0; display: inline-block; font: 750 10px system-ui; letter-spacing: 1px; text-transform: uppercase; color: var(--accent); border: 1px solid #c4fa6866; border-radius: 20px; padding: 4px 8px; }
 aside { right: 8px; bottom: 44px; display: grid; gap: min(1vh, 8px); }
 aside button { flex-direction: column; font-size: 13px; font-weight: 700; text-shadow: 0 1px 5px #000; min-height: 44px; }

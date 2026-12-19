@@ -111,6 +111,43 @@ class API(unittest.TestCase):
         self.assertTrue(all(p['chat']['id']=='-101' for p in posts))
         self.assertEqual(len(self.client.get('/api/feed?days=7').json()['posts']),2)
 
+    def test_private_progress_and_history(self):
+        self.login()
+        def watch(pid, watched=True):
+            return self.client.post(f'/api/posts/{pid}/progress?watched={watched}&seconds=4.5')
+        self.assertEqual(watch(2).status_code,404)
+        watch(3).raise_for_status()
+        watch(3,False).raise_for_status()
+        page = self.client.get('/api/feed?sort=personal').json()
+        self.assertEqual(page['unseen'],1)
+        self.assertEqual([p['id'] for p in page['posts']],[1,3])
+        self.assertEqual(page['posts'][1]['seconds'],4.5)
+        watch(1,False).raise_for_status()
+        self.db.execute('update publications set published=1')
+        self.assertEqual(self.client.get('/api/stats?days=7').json()['watched'],1)
+        self.assertEqual([p['id'] for p in self.client.get('/api/feed?sort=history&days=7').json()['posts']],[3])
+        self.login(5)
+        self.assertFalse(self.client.get('/api/feed?sort=history').json()['posts'])
+        self.assertEqual(self.client.get('/api/feed?sort=personal').json()['unseen'],2)
+        self.assertEqual(self.client.get('/api/feed').json()['posts'][0]['seconds'],0)
+
+    def test_personal_cursor_survives_swipes(self):
+        self.login()
+        with self.db:
+            self.db.executemany('''INSERT INTO publications(id,chat,message,source,published,author,platform,url)
+                VALUES (?,-101,?,?,1,'Автор','instagram','https://example.com')''',
+                [(-i,i,i) for i in range(10,55)])
+        ids, cursor = [], ''
+        while True:
+            page=self.client.get('/api/feed?sort=personal&cursor='+cursor).json()
+            ids.extend(p['id'] for p in page['posts'])
+            if not page['more']:
+                break
+            cursor=page['cursor']
+            self.client.post(f'/api/posts/{ids[-1]}/progress?watched=true&seconds=5').raise_for_status()
+        self.assertEqual(len(ids),47)
+        self.assertEqual(len(set(ids)),47)
+
     def test_votes_stats_and_private_bookmarks(self):
         self.login()
         self.client.post('/api/posts/3/bookmark?saved=true').raise_for_status()

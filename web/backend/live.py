@@ -120,6 +120,9 @@ def configure(app, *, telegram=None, database=None):
     if not groups or max(groups) >= 0 or not tg.token:
         raise RuntimeError('Missing Vidik group or token')
     db = database or sqlite3.connect('file:/data/bot.sqlite3?mode=rw', uri=True, timeout=1)
+    db.execute('''CREATE TABLE IF NOT EXISTS playback(
+        user INTEGER NOT NULL, publication INTEGER NOT NULL, touched INTEGER NOT NULL,
+        watched INTEGER, seconds REAL NOT NULL, PRIMARY KEY(user,publication))''')
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA cache_size=-1024')
     for table in ('vidik_groups', 'publications', 'attachments', 'participants', 'votes', 'bookmarks', 'keyboard_updates'):
@@ -176,16 +179,32 @@ def configure(app, *, telegram=None, database=None):
 
     @app.get('/api/feed')
     async def feed(sort: str = 'new', offset: int = 0, days: int = 0,
-                   chats=Depends(scope), user=Depends(identity)):
-        if sort not in ('new', 'best', 'saved', 'random') or offset < 0 or days not in (0, 7, 30):
+                   cursor: str = '', chats=Depends(scope), user=Depends(identity)):
+        if sort not in ('personal', 'history', 'new', 'best', 'saved', 'random') or offset < 0 or days not in (0, 7, 30):
             raise HTTPException(400)
-        return page(db, chats, user['id'], sort, offset, days)
+        if cursor and (sort != 'personal' or not re.fullmatch(r'\d{1,18}:[0-3]:-?\d{1,18}:-?\d{1,18}', cursor)):
+            raise HTTPException(400)
+        return page(db, chats, user['id'], sort, offset, days, cursor)
 
     @app.get('/api/stats')
     async def stats(days: int = 0, chats=Depends(scope), user=Depends(identity)):
         if days not in (0, 7, 30):
             raise HTTPException(400)
         return summary(db, chats, user['id'], days)
+
+    @app.post('/api/posts/{pid}/progress')
+    async def progress(watched: bool, seconds: float, post=Depends(publication), user=Depends(identity)):
+        if not 0 <= seconds <= 86400:
+            raise HTTPException(400)
+        now = time.time_ns() // 1000
+        with db:
+            previous = db.execute('SELECT watched FROM playback WHERE user=? AND publication=?',
+                                  (user['id'], post['id'])).fetchone()
+            db.execute('''INSERT INTO playback VALUES (?,?,?,?,?)
+                ON CONFLICT(user,publication) DO UPDATE SET touched=excluded.touched,
+                watched=coalesce(excluded.watched,playback.watched), seconds=excluded.seconds''',
+                (user['id'], post['id'], now, now if watched else None, seconds))
+        return {'first': watched and not (previous and previous[0] is not None)}
 
     @app.get('/api/posts/{pid}/voters')
     async def people(post=Depends(publication), user=Depends(identity)):
