@@ -10,25 +10,52 @@ def voters(db, post, uid):
     return [dict(row) for row in rows]
 
 
-def bounds(chats, days):
-    where = f"p.chat IN ({','.join('?' for _ in chats)}) AND p.published>=?"
-    return where, (*chats, int(time.time()) - days * 86400 if days else 0)
+def bounds(chats, days, history=False):
+    where = f"p.chat IN ({','.join('?' for _ in chats)})"
+    cutoff = int(time.time()) - days * 86400 if days else 0
+    if history:
+        return where + ' AND h.watched>=?', (*chats, cutoff * 1000000)
+    return where + ' AND p.published>=?', (*chats, cutoff)
 
 
-def page(db, chats, uid, sort, offset, days):
+def page(db, chats, uid, sort, offset, days, cursor=''):
     where, args = bounds(chats, days)
+    join = 'FROM publications p LEFT JOIN playback h ON h.publication=p.id AND h.user=?'
+    unseen = db.execute(f'SELECT count(*) {join} WHERE {where} AND h.watched IS NULL',
+                        (uid, *args)).fetchone()[0]
     if sort == 'saved':
         where += ' AND b.user IS NOT NULL'
-    order = {'best': 'score DESC,p.id DESC', 'random': 'random()'}.get(sort, 'p.id DESC')
+    if sort == 'history':
+        where, args = bounds(chats, days, history=True)
+    order = {'best': 'score DESC,p.id DESC', 'random': 'random()',
+             'history': 'p.watched DESC,p.id DESC'}.get(sort, 'p.id DESC')
+    rank = ''
+    after = ''
+    if sort == 'personal':
+        # A swipe changes rank. Seek past the last card, excluding activity
+        # since the first page so viewed cards cannot reappear in this pass.
+        start, bucket, key, last = (map(int, cursor.split(':')) if cursor else
+                                    (time.time_ns() // 1000, -1, 0, 0))
+        cutoff = start - 86400 * 1000000
+        rank = f''', CASE WHEN h.touched IS NULL THEN 0 WHEN h.watched IS NULL THEN 1
+                     WHEN h.touched < {cutoff} THEN 2 ELSE 3 END bucket,
+                 CASE WHEN h.touched IS NULL THEN -p.id
+                      WHEN h.watched IS NOT NULL AND h.touched < {cutoff}
+                      THEN ((p.id * {start % 99991 + 100003}) % 2147483647 * 48271) % 2147483647
+                      ELSE h.touched END ordering'''
+        where += ' AND (h.touched IS NULL OR h.touched < ?)'
+        after = 'WHERE (bucket,ordering,id) > (?,?,?)'
+        args = (*args, start, bucket, key, last)
+        order, offset = 'bucket,ordering,id', 0
     limit = 1 if sort == 'random' else 20
-    rows = db.execute(f'''SELECT p.*, b.user IS NOT NULL saved, count(v.user) score,
+    rows = db.execute(f'''SELECT * FROM (SELECT p.*, h.seconds, h.watched, b.user IS NOT NULL saved, count(v.user) score,
         max(CASE WHEN v.user=? THEN v.reaction ELSE -1 END) vote,
         count(CASE WHEN v.reaction=0 THEN 1 END) r0, count(CASE WHEN v.reaction=1 THEN 1 END) r1,
         count(CASE WHEN v.reaction=2 THEN 1 END) r2, count(CASE WHEN v.reaction=3 THEN 1 END) r3
-        FROM publications p LEFT JOIN votes v USING(chat,message)
+        {rank} {join} LEFT JOIN votes v USING(chat,message)
         LEFT JOIN bookmarks b ON b.publication=p.id AND b.user=?
-        WHERE {where} GROUP BY p.id ORDER BY {order} LIMIT ? OFFSET ?''',
-        (uid, uid, *args, limit + 1, offset)).fetchall()
+        WHERE {where} GROUP BY p.id) p {after} ORDER BY {order} LIMIT ? OFFSET ?''',
+        (uid, uid, uid, *args, limit + 1, offset)).fetchall()
     posts = []
     for row in rows[:limit]:
         pid = row['id']
@@ -39,6 +66,7 @@ def page(db, chats, uid, sort, offset, days):
         chat = str(row['chat'])
         link = f"https://t.me/c/{chat[4:]}/{row['message']}" if chat.startswith('-100') else row['url']
         posts.append(dict(id=pid, author=row['author'], authorId=row['author_id'],
+                          seconds=row['seconds'] or 0, watched=row['watched'] is not None,
                           chat=dict(id=chat, name=row['chat_title'] or 'Группа'), title=row['platform'],
                           link=link, files=files, score=row['score'], saved=bool(row['saved']),
                           vote=row['vote'], votes=[row[f'r{i}'] for i in range(4)]))
@@ -48,7 +76,12 @@ def page(db, chats, uid, sort, offset, days):
                            (chat,)).fetchone()
         if title:
             groups.append({'id': str(chat), 'name': title[0] or 'Группа'})
-    return dict(posts=posts, chats=groups, more=sort != 'random' and len(rows) > limit)
+    next_cursor = ''
+    if sort == 'personal' and len(rows) > limit:
+        tail = rows[limit-1]
+        next_cursor = f"{start}:{tail['bucket']}:{tail['ordering']}:{tail['id']}"
+    return dict(posts=posts, chats=groups, unseen=unseen, cursor=next_cursor,
+                more=sort != 'random' and len(rows) > limit)
 
 
 def summary(db, chats, uid, days):
@@ -67,7 +100,10 @@ def summary(db, chats, uid, days):
             ORDER BY total DESC, {key} LIMIT ?''', (*args, *extra, limit))
         return [list(row) for row in rows]
 
-    return dict(metrics=[*counts, saved], authors=leaders('author', 'p.author_id IS NOT NULL', limit=50),
+    history, params = bounds(chats, days, history=True)
+    watched = db.execute(f'''SELECT count(*) FROM playback h JOIN publications p ON p.id=h.publication
+        WHERE h.user=? AND {history}''', (uid, *params)).fetchone()[0]
+    return dict(watched=watched, metrics=[*counts, saved], authors=leaders('author', 'p.author_id IS NOT NULL', limit=50),
                 fans=leaders('voter', 'p.author_id=? AND v.user<>?', uid, uid),
                 recipients=leaders('author', 'v.user=? AND p.author_id<>?', uid, uid),
                 poop=leaders('voter', 'p.author_id=? AND v.user<>? AND v.reaction=3', uid, uid))

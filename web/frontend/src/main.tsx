@@ -44,7 +44,9 @@ const icons = [Clapperboard, Trophy, Bookmark, CircleUserRound]
 type Actions = {saved: boolean, vote: number, save(): void, react(i: number): void, inspect(i: number): void}
 const time = (t: number) => `${Math.floor(t/60)}:${String(Math.floor(t%60)).padStart(2, '0')}`
 
-function Card({post, active, muted, toggleSound, actions}: {
+function Card({post, active, preload, ready, muted, toggleSound, actions, progress}: {
+  preload:boolean, ready():void
+  progress(p:Post, watched:boolean, seconds:number):void
   post: Post, active: boolean, muted: boolean, toggleSound(): void, actions: Actions
 }) {
   const media = useRef<HTMLVideoElement>(null)
@@ -53,11 +55,69 @@ function Card({post, active, muted, toggleSound, actions}: {
   const [elapsed, setElapsed] = useState(0)
   const [duration, setDuration] = useState(0)
   const [failed, setFailed] = useState(false)
+  const [photoReady,setPhotoReady] = useState(false)
   const album = post.slides.length > 0
   const file = post.files?.[slide]
   const videoSlide = album && file?.kind === 'video'
   const src = videoSlide ? file.src : post.src
+  const warm = preload && (!album || videoSlide)
   const poster = videoSlide ? '' : post.slides[slide] ?? post.poster
+  const report = useRef(progress)
+  report.current = progress
+  const latest = useRef(post)
+  latest.current = post
+  const mark = useRef(()=>{})
+  useEffect(()=>{
+    if (!active || !post.files || file?.large) return
+    const el = media.current!
+    let seen = false, played = 0, last = el.currentTime, position = post.seconds ?? 0
+    let saved = -1
+    const entered = performance.now()
+    function flush() {
+      if (saved===position) return
+      saved=position
+      report.current(latest.current,seen,position)
+    }
+    mark.current=()=>{
+      if (seen || document.hidden) return
+      seen=true
+      saved=-1
+      flush()
+    }
+    function tick() {
+      const current = el.currentTime
+      if (current>last && current-last<1 && !el.seeking && !document.hidden && !el.paused) {
+        played+=current-last
+        position=el.duration-current<0.6 ? 0 : current
+        if (played>=Math.min(3,el.duration/2)) mark.current()
+        if (seen && Math.abs(position-saved)>=5) flush()
+      }
+      last=current
+    }
+    function hidden() { if (document.hidden && (seen || played>0)) flush() }
+    if (!album) el.addEventListener('timeupdate',tick)
+    document.addEventListener('visibilitychange',hidden)
+    return ()=>{
+      el.removeEventListener('timeupdate',tick)
+      document.removeEventListener('visibilitychange',hidden)
+      mark.current=()=>{}
+      if (!el.error && (seen || played>0 || performance.now()-entered>80)) flush()
+    }
+  },[active,post.id])
+  useEffect(()=>{
+    if (!active || !photoReady || post.slides.length!==1 || videoSlide) return
+    let timer:number
+    function restart() {
+      clearTimeout(timer)
+      if (!document.hidden) timer=window.setTimeout(()=>mark.current(),2000)
+    }
+    restart()
+    document.addEventListener('visibilitychange',restart)
+    return ()=>{clearTimeout(timer);document.removeEventListener('visibilitychange',restart)}
+  },[active,photoReady])
+  useEffect(()=>{
+    if (active && (!src || failed || file?.large)) ready()
+  },[active,src,failed,file?.large])
   function play() {
     void media.current?.play().catch(() => setPlaying(false))
   }
@@ -71,26 +131,40 @@ function Card({post, active, muted, toggleSound, actions}: {
     document.addEventListener('visibilitychange', sync)
     return () => { document.removeEventListener('visibilitychange', sync); el.pause() }
   }, [active,src,file?.large])
-  useEffect(()=>{setElapsed(0);setDuration(0);setFailed(false)},[src,active])
+  useEffect(()=>{
+    const el=media.current!
+    setElapsed(el.currentTime)
+    setDuration(el.duration || 0)
+    setFailed(!!el.error)
+  },[src,active])
   function toggle() {
     if (failed) { setFailed(false); media.current?.load() }
     if (media.current?.paused) play()
     else media.current?.pause()
   }
   return <article aria-label={post.title} style={{'--poster': poster && active ? `url("${poster}")` : 'none'} as React.CSSProperties}>
-    <video ref={media} muted={muted} loop playsInline preload="none" src={active && !file?.large && src || undefined}
+    <video ref={media} muted={muted} loop playsInline preload={warm || active ? 'auto' : 'none'}
+      src={(active || warm) && !file?.large && src || undefined}
       poster={!album && post.poster || undefined} className={album && !videoSlide ? 'soundtrack' : ''}
       onTimeUpdate={e => setElapsed(e.currentTarget.currentTime)}
-      onLoadedMetadata={e => setDuration(e.currentTarget.duration)}
-      onPlaying={() => setPlaying(true)} onPause={() => setPlaying(false)}
+      onLoadedMetadata={e => {
+        const el=e.currentTarget
+        setDuration(el.duration)
+        if (!album && post.seconds && post.seconds<el.duration-.6) el.currentTime=post.seconds
+      }}
+      onPlaying={()=>{setPlaying(true);if(active) ready()}} onPause={() => setPlaying(false)}
       onError={() => setFailed(true)} />
     {album && <div className="slides" style={{position:'absolute',inset:0}} onScroll={e => {
       const el = e.currentTarget
-      setSlide(Math.round(el.scrollLeft / el.clientWidth))
+      const next=Math.round(el.scrollLeft / el.clientWidth)
+      if (next!==slide && next>=0 && next<post.slides.length) {
+        mark.current()
+        setSlide(next)
+      }
     }}>
       {post.slides.map((src,i) => <button key={src} onClick={toggle} aria-label={`Слайд ${i+1}, воспроизведение`}>
         {post.files?.[i].kind !== 'video' && (!post.files || active && Math.abs(i-slide)<=1) &&
-          <img src={src} alt={`Слайд ${i+1}`} onError={()=>setFailed(true)}/>}
+          <img src={src} alt={`Слайд ${i+1}`} onLoad={()=>setPhotoReady(true)} onError={()=>setFailed(true)}/>}
       </button>)}
     </div>}
     {!album && <button className="surface" onClick={toggle} aria-label={playing ? 'Пауза' : 'Смотреть'} />}
@@ -133,12 +207,12 @@ function Card({post, active, muted, toggleSound, actions}: {
 function App({user}: {user: User|null}) {
   const [tab, setTab] = useState(0)
   const [chat, setChat] = useState('')
-  const [best, setBest] = useState(false)
+  const [mode, setMode] = useState(user?'personal':'new')
   const [index, setIndex] = useState(0)
-  const [muted, setMuted] = useState(true)
+  const [muted, setMuted] = useState(false)
   const [clean, setClean] = useState(false)
   const [days,setDays] = useState(0)
-  const live = useTimeline(user, chat, tab, best, days)
+  const live = useTimeline(user, chat, tab, mode, days)
   const {selected,setSelected} = live
   const chats = user ? live.chats : demoChats
   const posts: Post[] = user ? live.posts : demoPosts
@@ -168,8 +242,22 @@ function App({user}: {user: User|null}) {
   const authors = new Map<string, number>()
   for (const post of visible) authors.set(post.author, (authors.get(post.author) ?? 0) + score(post))
   const order = selected && user && !live.error ? [visible.find(p=>p.id===selected.id) ?? selected,
-    ...visible.filter(p=>p.id!==selected.id)] : best ? ranked : visible
+    ...visible.filter(p=>p.id!==selected.id)] : mode==='best' ? ranked : visible
   const current = order[index]?.id
+  const [buffered,setBuffered] = useState<number>()
+  const [prefetch,setPrefetch] = useState<number>()
+  useEffect(()=>{
+    let timer:number
+    function schedule() {
+      clearTimeout(timer)
+      setPrefetch(undefined)
+      if (!document.hidden && tab===0 && user && current===buffered)
+        timer=window.setTimeout(()=>setPrefetch(current),350)
+    }
+    schedule()
+    document.addEventListener('visibilitychange',schedule)
+    return ()=>{clearTimeout(timer);document.removeEventListener('visibilitychange',schedule)}
+  },[current,buffered,tab,user])
   useEffect(()=>{
     if (!user || tab!==0 || !current) return
     const refresh = ()=>{ if (!document.hidden) void live.votes(current) }
@@ -210,7 +298,8 @@ function App({user}: {user: User|null}) {
         }}>
           {!order.length && <div className="empty">{live.error || 'Пока нет публикаций'}</div>}
           {order.map((post,i) => user && Math.abs(i-index)>1 ? <article key={post.id}/> :
-            <Card key={post.id} post={post} active={order[index] === post}
+            <Card key={post.id} post={post} active={order[index] === post} progress={live.progress}
+            ready={()=>setBuffered(post.id)} preload={i===index+1 && prefetch===current}
             muted={muted} toggleSound={() => setMuted(!muted)} actions={{
               saved: post.saved ?? saved[post.id], vote: post.vote ?? votes[post.id],
               inspect: async filter => {
@@ -226,9 +315,12 @@ function App({user}: {user: User|null}) {
                 setVotes(votes.map((v,i) => i === post.id ? (v === n ? -1 : n) : v)),
             }}/>)}
         </div>
-        <header>
-          {['Новые','Лучшие'].map((title,i) => <button key={title} aria-pressed={best === !!i}
-            onClick={() => {setSelected(null);setBest(!!i); open(0);if(user && best===!!i) void live.load(true)}}>{title}</button>)}
+        <header className={user?'personal':''}>
+          {Object.entries({personal:'Для тебя',new:'Новые',best:'Лучшие'}).map(([key,title]) =>
+            (user || key!=='personal') && <button key={key} aria-pressed={mode===key}
+            onClick={() => {setSelected(null);setMode(key); open(0);if(user && mode===key) void live.load(true)}}>
+              {title}{key==='personal' && live.unseen>0 && <sup aria-label={`Не просмотрено: ${live.unseen}`}>{live.unseen}</sup>}
+            </button>)}
           <button aria-label="Случайный пост" disabled={!user && order.length < 2}
             onClick={() => {
               if(user) {setSelected(null);void live.load(true,true);open(0)}
@@ -251,13 +343,14 @@ function App({user}: {user: User|null}) {
           <h2>Публикации</h2>
         </>}
         {tab === 3 && (!user || live.stats) && <Profile posts={people} saved={savedCount} user={user} stats={live.stats}/>}
+        {tab===3 && user && <h2>История просмотров · {live.stats?.watched ?? 0}</h2>}
         {tab === 2 && !live.error && (user ? !visible.length : savedCount === 0) && <p>{chat ? 'В этой беседе нет сохранённых публикаций. ' : ''}Нажми на закладку в ленте, чтобы добавить сюда первый мем.</p>}
-        {tab !== 3 && ranked.filter(p => tab === 1 || p.saved || saved[p.id]).map((p,i) =>
+        {(tab !== 3 || user) && ranked.filter(p => tab !== 2 || p.saved || saved[p.id]).map((p,i) =>
           <button key={p.id} onClick={() => {if(user) setSelected(p);open(user ? 0 : order.indexOf(p))}}>
             {tab === 1 && <b>{i+1}</b>}{p.poster && <img loading="lazy" src={p.poster} alt=""/>}
             <div><strong>{p.author}</strong><p>{p.title}</p><small>{p.chat.name} · Реакции: {score(p)}</small></div>
           </button>)}
-        {tab!==3 && live.more && <button onClick={()=>live.load()}>Показать ещё</button>}
+        {live.more && <button onClick={()=>live.load()}>Показать ещё</button>}
       </div>}
     </div>
     <nav>{icons.map((Icon,i) => <button key={i} aria-pressed={tab===i}
