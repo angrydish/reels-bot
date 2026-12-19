@@ -29,7 +29,12 @@ aside span { display: grid; place-items: center; background: #11121a60; border: 
 aside [aria-pressed=true] span { border-color: var(--accent); background: #293320; }
 aside [aria-pressed=true], nav [aria-pressed=true] { color: var(--accent); }
 .play { top: 50%; left: 50%; transform: translate(-50%,-50%); background: #0007; padding: 16px; border-radius: 48px; }
-.dots { top: 72px; left: 50%; transform: translateX(-50%); display: flex; gap: 6px; pointer-events: none; }
+.scope { position: absolute; z-index: 2; top: 20px; right: 16px; max-width: 70%; display: flex; align-items: center; gap: 8px; background: #11121ace; border: 1px solid #ffffff36; padding: 0 14px; height: 40px; border-radius: 24px; font-size: 14px; font-weight: 600; }
+.scope.onFeed { top: calc(max(8px, env(safe-area-inset-top)) + 50px); right: 50%; transform: translateX(50%); width: max-content; }
+.scope svg:first-child { color: var(--accent); }
+.scope select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font-size: 16px; }
+.scope:focus-within { outline: 2px solid var(--accent); }
+.dots { top: calc(max(8px, env(safe-area-inset-top)) + 103px); left: 50%; transform: translateX(-50%); display: flex; gap: 6px; pointer-events: none; }
 .dots i { width: 7px; height: 7px; border-radius: 8px; background: #ffffff70; }
 .dots .current { background: white; width: 16px; }
 section { bottom: 58px; left: 18px; right: 70px; text-shadow: 0 1px 5px #000; pointer-events: none; }

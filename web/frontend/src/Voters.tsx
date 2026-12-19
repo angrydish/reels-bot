@@ -9,7 +9,7 @@ const names = ('Лера Даня Настя Артём Маша Рома Пол
   'Соня Лев Юля Денис Нина Петя Ира Руслан Лиза Андрей Ксюша Ваня Глеб Яна Костя Миша Зоя Илья Рита').split(' ')
 
 type Vote = {name: string, reaction: number}
-type DemoPost = {author: string, voters: Vote[]}
+type DemoPost = {id: number, author: string, voters: Vote[]}
 export function demoVoters(counts: number[], vote: number, postId: number) {
   const rows: Vote[] = []
   for (const [reaction, count] of counts.entries()) {
@@ -64,7 +64,7 @@ export function Voters({posts, id, initial, close}: {posts: DemoPost[], id:numbe
   const sheet = useRef<HTMLDialogElement>(null)
   const [filter, setFilter] = useState(initial)
   const [person, setPerson] = useState('')
-  const rows = posts[id].voters
+  const rows = posts.find(post => post.id === id)?.voters ?? []
   useEffect(() => {
     const el = sheet.current!
     el.showModal()
@@ -127,6 +127,6 @@ export function Profile({posts, saved}: {posts: DemoPost[], saved:number}) {
     {leaders('Мои главные фанаты',others.map(v=>v.name))}
     {leaders('Кому я ставлю реакции',sent.map(p=>p.author).filter(name=>name!==me))}
     {leaders('Кто чаще ставит мне 💩',others.filter(v=>v.reaction===3).map(v=>v.name))}
-    <p>Демо на двух публикациях. Голоса и закладки действуют до перезагрузки страницы.</p>
+    <p>Демо. Голоса и закладки действуют до перезагрузки страницы.</p>
   </>
 }
