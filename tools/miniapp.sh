@@ -35,6 +35,10 @@ PY
     DOCKER_CONFIG="$REGISTRY_CONFIG" docker push "$tag"
   fi
 done
+fixture=$(mktemp -d)
+trap 'rm -rf -- "$fixture"' EXIT
+cp .env.example "$fixture/.env"
+cp deploy/compose.prod.yaml "$fixture/"
 BOT_IMAGE="$image" DUCKDNS_NAME=sample VIDIK_WEB_IMAGE="$image-web" VIDIK_CADDY_IMAGE="$image-caddy" \
-  VIDIK_CHAT_IDS=-100 VIDIK_ENABLED=true docker compose --project-directory . --env-file .env.example \
-  --profile miniapp -f deploy/compose.prod.yaml config --no-env-resolution --quiet
+  VIDIK_CHAT_IDS=-100 VIDIK_ENABLED=true docker compose --project-directory "$fixture" --env-file "$fixture/.env" \
+  --profile miniapp -f "$fixture/compose.prod.yaml" config --quiet
