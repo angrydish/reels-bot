@@ -91,9 +91,10 @@ def failure_message(source, detail):
         'not_found': f'{source} не нашёл публикацию (404).',
         'too_large': 'Ролик больше допустимого размера.',
         'photo_too_large': 'Фотография больше 10 МБ; отправить её без обработки нельзя.',
-        'photo_unavailable': 'Instagram не предоставил доступное изображение. Возможно, доступ ограничен или данные публикации неполные.',
+        'photo_unavailable': f'{source} не предоставил доступное изображение. Возможно, доступ ограничен или данные публикации неполные.',
         'photo_conversion_failed': 'Не удалось подготовить фотографию в формате JPEG для Telegram.',
-        'no_video_formats': f'{source} не вернул видеопоток (No video formats found). Это может быть фотография или ограничение доступа; это не обязательно ошибка cookies.',
+        'no_video_formats': ('TikTok не предоставил доступное видео или фотоальбом. Возможно, публикация ограничена или недоступна.'
+                             if source == 'TikTok' else f'{source} не вернул видеопоток (No video formats found). Это может быть фотография или ограничение доступа; это не обязательно ошибка cookies.'),
         'format': f'{source} не предоставил подходящее видео MP4.',
         'memory': 'Загрузчику не хватило памяти. Попробуй другой ролик.',
         'music_unavailable': 'Instagram не отдал доступную музыку этой фотографии. Фото остаётся в чате.',
@@ -334,7 +335,7 @@ async def download(url, directory, cookies=None, timeout=150, *, music_video=Fal
     diagnostics = Path(directory) / 'download.log'
     returncode = await run_process(args, diagnostics, timeout, source)
     album = Path(directory) / 'album.json'
-    if instagram and not music_video and returncode == 0 and album.exists():
+    if not youtube and not music_video and returncode == 0 and album.exists():
         data = read_album(album, allow_unconverted=True)
         manifest = json.loads(album.read_text())
         changed = False

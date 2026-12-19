@@ -1,0 +1,239 @@
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from yt_dlp import YoutubeDL
+
+from bot import Job, ReelsBot
+from core import Store, extract_urls, normalize_url
+from download_limits import DownloadLimitExceeded
+from downloader import DownloadError, download, failure_message, read_album
+from tiktok_worker import TikTokError, fetch, media_url, options, resolve_url, save_asset, tiktok_extractor
+
+SHORT = 'https://vt.tiktok.com/ZSpNGABeo/'
+POST_ID = '7704379303017909512'
+PHOTO = f'https://www.tiktok.com/@svp_dev/photo/{POST_ID}/'
+VIDEO = PHOTO.replace('/photo/', '/video/')
+IMAGE = 'https://p16-sign.tiktokcdn-us.com/image.jpg?private=signature'
+AUDIO = 'https://sf16-music.tiktokcdn.com/audio.mp3?private=signature'
+JPEG = b'\xff\xd8\xffphoto'
+
+
+def raw_post(count=2, music=True):
+    return {'id': POST_ID, 'imagePost': {'cover': {'urlList': ['https://evil.example/crop.jpg']},
+            'images': [{'imageURL': {'urlList': [IMAGE + f'&index={i}']},
+                        'imageWidth': 1180, 'imageHeight': 1198} for i in range(count)]},
+            'music': {'playUrl': AUDIO, 'duration': 60} if music else {}}
+
+
+def response(url=IMAGE, body=JPEG, headers=None):
+    stream = io.BytesIO(body)
+    stream.headers = headers or {}
+    stream.url = url
+    return stream
+
+
+def album_client(raw=None):
+    extractor = tiktok_extractor()
+    info = extractor._parse_aweme_video_web(raw or raw_post(), VIDEO, POST_ID)
+    return SimpleNamespace(extract_info=MagicMock(return_value=info),
+                           process_ie_result=MagicMock(),
+                           urlopen=MagicMock(side_effect=lambda req: response(req.url,
+                               b'audio' if req.url == AUDIO else JPEG)))
+
+
+class TikTokAlbumTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    client = staticmethod(album_client)
+
+    def test_direct_photo_short_redirect_and_hidden_links_are_supported(self):
+        self.assertEqual(normalize_url(PHOTO.replace('www.', 'm.') + '?tracking=1'), PHOTO)
+        self.assertEqual(extract_urls('Фото', [PHOTO, SHORT]), [PHOTO, SHORT])
+        result = MagicMock()
+        result.__enter__.return_value = SimpleNamespace(status_code=301, headers={'Location': PHOTO},
+                                                       raise_for_status=MagicMock())
+        session = SimpleNamespace(head=MagicMock(return_value=result))
+        self.assertEqual(resolve_url(SHORT, session), PHOTO)
+        session.head.assert_called_once()
+        self.assertFalse(session.head.call_args.kwargs['allow_redirects'])
+        self.assertEqual(resolve_url(PHOTO, session), PHOTO)
+        session.head.assert_called_once()
+
+    def test_photo_and_video_extractor_share_same_post_metadata_without_generic(self):
+        for url in (PHOTO, VIDEO):
+            with YoutubeDL(options(self.root), auto_init=False) as ydl:
+                extractor = tiktok_extractor()
+                self.assertTrue(extractor.suitable(url))
+                self.assertFalse(extractor.suitable('https://www.tiktok.com/@svp_dev'))
+                ydl.add_info_extractor(extractor)
+                with patch.object(extractor, '_extract_web_data_and_status', return_value=(raw_post(), 0)) as get:
+                    info = ydl.extract_info(url, download=False, process=False, ie_key='TikTok')
+                self.assertEqual(info['_tiktok_images'], raw_post()['imagePost']['images'])
+                self.assertEqual(info['_tiktok_music']['playUrl'], AUDIO)
+                self.assertEqual(get.call_args.args[0], VIDEO.rstrip('/'))
+                self.assertEqual(get.call_args.args[1], POST_ID)
+
+    def test_all_images_in_order_and_music_as_separate_bounded_asset(self):
+        client = self.client()
+        fetch(client, PHOTO, self.root)
+        data = read_album(self.root / 'album.json')
+        self.assertEqual([path.name for path, _ in data['items']], ['item-00.jpg', 'item-01.jpg'])
+        self.assertEqual(data['audio_status'], 'pending')
+        self.assertEqual([call.args[0].url for call in client.urlopen.call_args_list],
+                         [IMAGE + '&index=0', IMAGE + '&index=1', AUDIO])
+        self.assertEqual(json.loads((self.root / 'music.json').read_text()), {'start': 0, 'duration': 30})
+        self.assertNotIn('https:', (self.root / 'album.json').read_text())
+        self.assertNotIn('signature', (self.root / 'music.json').read_text())
+        client.process_ie_result.assert_not_called()
+
+    def test_photo_data_on_video_url_is_not_mistaken_for_audio_only_video(self):
+        client = self.client(raw_post(music=False))
+        fetch(client, VIDEO, self.root)
+        self.assertEqual(read_album(self.root / 'album.json')['audio_status'], 'none')
+        client.process_ie_result.assert_not_called()
+
+    def test_foreign_credentials_ports_and_local_asset_urls_are_rejected(self):
+        for url in ('https://tiktokcdn.com.evil.org/a', 'https://evil.org/a',
+                    'http://p16.tiktokcdn.com/a', 'https://p16.tiktokcdn.com:443/a',
+                    'https://user:secret@p16.tiktokcdn.com/a', 'file:///etc/passwd',
+                    'https://127.0.0.1/a', 'https://[broken'):
+            self.assertFalse(media_url(url))
+            client = SimpleNamespace(urlopen=MagicMock())
+            with self.assertRaises(TikTokError):
+                save_asset(client, [url], self.root, 'photo')
+            client.urlopen.assert_not_called()
+
+    def test_media_request_fallback_is_bounded_and_rejects_html_and_partial_files(self):
+        client = SimpleNamespace(urlopen=MagicMock(side_effect=lambda req: response(req.url, b'<html>blocked</html>')))
+        with self.assertRaises(TikTokError):
+            save_asset(client, [IMAGE + f'&i={i}' for i in range(10)], self.root, 'photo')
+        self.assertEqual(client.urlopen.call_count, 3)
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_asset_sizes_are_checked_with_or_without_content_length(self):
+        for audio, marker in ((False, 'PHOTO_TOO_LARGE'), (True, 'MUSIC_TOO_LARGE')):
+            for headers in ({}, {'Content-Length': '100'}):
+                client = SimpleNamespace(urlopen=MagicMock(return_value=response(IMAGE, JPEG * 10, headers)))
+                with patch('tiktok_worker.MAX_PHOTO_BYTES', 8), patch('tiktok_worker.MAX_AUDIO_BYTES', 8):
+                    with self.assertRaisesRegex(TikTokError, marker):
+                        save_asset(client, [IMAGE], self.root, 'asset', audio=audio)
+                self.assertFalse(list(self.root.iterdir()))
+
+    def test_missing_image_does_not_publish_partial_album(self):
+        raw = raw_post()
+        raw['imagePost']['images'][1] = {'thumbnail': IMAGE}
+        with self.assertRaisesRegex(TikTokError, 'PHOTO_UNAVAILABLE'):
+            fetch(self.client(raw), PHOTO, self.root)
+        self.assertFalse((self.root / 'album.json').exists())
+
+    def test_count_and_total_size_limits_do_not_truncate_the_album(self):
+        for count, diagnostic in ((0, 'ALBUM_UNAVAILABLE'), (1, 'ALBUM_UNAVAILABLE'), (21, 'ALBUM_TOO_MANY')):
+            client = self.client(raw_post(count=count))
+            with self.assertRaisesRegex(TikTokError, diagnostic):
+                fetch(client, PHOTO, self.root)
+            client.urlopen.assert_not_called()
+        with patch('tiktok_worker.MAX_ALBUM_BYTES', len(JPEG)):
+            with self.assertRaisesRegex(TikTokError, 'ALBUM_TOO_LARGE'):
+                fetch(self.client(), PHOTO, self.root)
+        self.assertFalse((self.root / 'album.json').exists())
+
+    def test_wrong_post_id_is_rejected_before_any_cdn_request(self):
+        raw = raw_post()
+        raw['id'] = '1111111111111111111'
+        client = self.client(raw)
+        with self.assertRaises(TikTokError):
+            fetch(client, PHOTO, self.root)
+        client.urlopen.assert_not_called()
+
+    def test_optional_music_failure_preserves_all_photos(self):
+        client = self.client()
+        original = client.urlopen.side_effect
+        client.urlopen.side_effect = lambda req: response(AUDIO, b'') if req.url == AUDIO else original(req)
+        fetch(client, PHOTO, self.root)
+        data = read_album(self.root / 'album.json')
+        self.assertEqual(len(data['items']), 2)
+        self.assertEqual(data['audio_status'], 'failed')
+        self.assertFalse((self.root / 'audio.bin').exists())
+
+    def test_global_budget_failure_cannot_be_swallowed_as_optional_audio(self):
+        client = self.client()
+        original = client.urlopen.side_effect
+        def get(req):
+            if req.url == AUDIO:
+                raise DownloadLimitExceeded('DOWNLOAD_BUDGET_EXCEEDED')
+            return original(req)
+        client.urlopen.side_effect = get
+        with self.assertRaises(DownloadLimitExceeded):
+            fetch(client, PHOTO, self.root)
+        self.assertFalse((self.root / 'album.json').exists())
+
+    def test_tiktok_errors_do_not_blame_instagram_cookies(self):
+        for detail in ('No video formats found', 'PHOTO_UNAVAILABLE'):
+            message = failure_message('TikTok', detail)
+            self.assertNotIn('Instagram', message)
+            self.assertNotIn('cookies', message)
+            self.assertIn('Исходное сообщение не удалено.', message)
+
+
+class TikTokAlbumPipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_album_reuses_pipeline_without_cookies_or_music_render_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            client = album_client()
+            async def run(args, diagnostics, timeout, source):
+                self.assertTrue(args[1].endswith('tiktok_worker.py'))
+                self.assertNotIn('--cookies', args)
+                self.assertNotIn('--music-video', args)
+                fetch(client, PHOTO, root)
+                return 0
+            async def audio(directory):
+                (Path(directory) / 'album-audio.m4a').write_bytes(b'audio')
+            with patch('downloader.run_process', run), patch('downloader.prepare_album_audio', audio):
+                album = await download(SHORT, root, cookies='/nonexistent-instagram-cookie')
+            self.assertEqual(read_album(album)['audio_status'], 'ready')
+            self.assertFalse((root / 'cookies.txt').exists())
+
+    async def test_real_handler_sends_album_audio_reactions_and_caches_without_deleting_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = Store(root / 'state.db')
+            try:
+                service = ReelsBot(store)
+                message = SimpleNamespace(chat_id=-100, message_id=7, message_thread_id=5,
+                    from_user=SimpleNamespace(full_name='Никита'), sender_chat=None, delete=AsyncMock())
+                bot = SimpleNamespace(send_media_group=AsyncMock(return_value=[
+                    SimpleNamespace(message_id=100+i, photo=[SimpleNamespace(file_id=f'photo-{i}')]) for i in range(2)]),
+                    send_audio=AsyncMock(return_value=SimpleNamespace(message_id=102, audio=SimpleNamespace(file_id='audio-id'))),
+                    send_message=AsyncMock(return_value=SimpleNamespace(message_id=103)))
+                async def assets(url, directory, cookies):
+                    fetch(album_client(), PHOTO, directory)
+                    path = Path(directory) / 'album.json'
+                    data = json.loads(path.read_text())
+                    data['audio_status'] = 'ready'
+                    (Path(directory) / 'album-audio.m4a').write_bytes(b'audio')
+                    path.write_text(json.dumps(data))
+                    return path
+                store.set_auto_delete(-100, True)
+                with patch('bot.download', assets):
+                    await service.process(Job(message, [SHORT], True), bot)
+                self.assertEqual(len(bot.send_media_group.call_args.kwargs['media']), 2)
+                self.assertEqual(bot.send_media_group.call_args.kwargs['message_thread_id'], 5)
+                self.assertEqual(bot.send_audio.call_args.kwargs['reply_parameters'].message_id, 100)
+                self.assertIsNotNone(bot.send_message.call_args.kwargs['reply_markup'])
+                self.assertEqual(store.sent_kind(-100, 7, SHORT), 'album')
+                self.assertEqual(store.cached_media(-100, SHORT)[1], 'album')
+                message.delete.assert_not_awaited()
+                message.message_id = 8
+                with patch('bot.download', AsyncMock()) as get:
+                    await service.process(Job(message, [SHORT], False), bot)
+                get.assert_not_awaited()
+            finally:
+                store.close()

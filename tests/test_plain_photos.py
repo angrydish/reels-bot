@@ -63,6 +63,75 @@ class PlainPhotoTests(unittest.TestCase):
         self.assertEqual((self.directory / 'photo.jpg').read_bytes(), JPEG)
         self.assertEqual(json.loads((self.directory / 'photo_music.json').read_text()), {'available': False})
 
+    def test_original_landscape_wins_over_larger_square_thumbnail(self):
+        from yt_dlp import YoutubeDL
+
+        full = IMAGE + '&full=1'
+        raw = {'pk': '123456789', 'media_type': 1, 'original_width': 1440, 'original_height': 1042,
+               'image_versions2': {'candidates': [
+                   {'url': IMAGE, 'width': 1042, 'height': 1042},
+                   {'url': full, 'width': 1080, 'height': 782}]}}
+        with YoutubeDL({'quiet': True}, auto_init=False) as real:
+            extractor = instagram_extractor()
+            extractor.set_downloader(real)
+            info = extractor._extract_product(raw)
+        ydl = SimpleNamespace(urlopen=MagicMock(return_value=response(JPEG)))
+        save_photo(ydl, info, self.directory)
+        self.assertEqual(ydl.urlopen.call_args.args[0].url, full)
+
+    def test_graphql_portrait_display_is_not_replaced_with_square_preview(self):
+        from yt_dlp import YoutubeDL
+
+        full = IMAGE + '&portrait=1'
+        raw = {'__typename': 'GraphImage', 'id': '123456789',
+               'dimensions': {'width': 1080, 'height': 1440}, 'display_url': full,
+               'thumbnail_resources': [{'src': IMAGE, 'config_width': 1080, 'config_height': 1080}]}
+        with YoutubeDL({'quiet': True}, auto_init=False) as real:
+            extractor = instagram_extractor()
+            extractor.set_downloader(real)
+            info = extractor._extract_product(raw)
+        ydl = SimpleNamespace(urlopen=MagicMock(return_value=response(JPEG)))
+        save_photo(ydl, info, self.directory)
+        self.assertEqual(ydl.urlopen.call_args.args[0].url, full)
+
+    def test_failed_full_frame_does_not_silently_fall_back_to_a_crop(self):
+        full = IMAGE + '&full=1'
+        ydl = SimpleNamespace(urlopen=MagicMock(return_value=response(b'<html>expired</html>')))
+        with self.assertRaisesRegex(PhotoError, 'PHOTO_UNAVAILABLE'):
+            save_photo(ydl, {'original_width': 1440, 'original_height': 1042, 'thumbnails': [
+                {'url': IMAGE, 'width': 1042, 'height': 1042},
+                {'url': full, 'width': 1080, 'height': 782}]}, self.directory)
+        self.assertEqual(ydl.urlopen.call_count, 1)
+        self.assertEqual(ydl.urlopen.call_args.args[0].url, full)
+
+    def test_display_geometry_fallback_and_rounding_keep_the_full_frame(self):
+        full = IMAGE + '&full=1'
+        for info in (
+            {'display_resources': [{'src': full, 'config_width': 1080, 'config_height': 782}]},
+            {'original_width': 1440, 'original_height': 1042,
+             'image_versions2': {'candidates': [{'url': full, 'width': 480, 'height': 347}]}},
+        ):
+            info['thumbnail_resources'] = [{'src': IMAGE, 'config_width': 1042, 'config_height': 1042}]
+            ydl = SimpleNamespace(urlopen=MagicMock(return_value=response(JPEG)))
+            save_photo(ydl, info, self.directory)
+            self.assertEqual(ydl.urlopen.call_args.args[0].url, full)
+
+    def test_carousel_children_keep_independent_original_geometry(self):
+        from yt_dlp import YoutubeDL
+
+        raw = {'pk': '123456789', 'carousel_media': [
+            {'pk': '1', 'original_width': 1440, 'original_height': 1042,
+             'image_versions2': {'candidates': [{'url': IMAGE, 'width': 1080, 'height': 782}]}},
+            {'pk': '2', 'original_width': 1080, 'original_height': 1440,
+             'image_versions2': {'candidates': [{'url': IMAGE, 'width': 810, 'height': 1080}]}},
+        ]}
+        with YoutubeDL({'quiet': True}, auto_init=False) as real:
+            extractor = instagram_extractor()
+            extractor.set_downloader(real)
+            info = extractor._extract_product(raw)
+        self.assertEqual([entry['_photo_dimensions'] for entry in info['entries']], [
+            {'width': 1440, 'height': 1042}, {'width': 1080, 'height': 1440}])
+
     def test_graphql_carousel_is_not_collapsed_to_cover(self):
         from yt_dlp import YoutubeDL
 

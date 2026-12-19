@@ -19,10 +19,11 @@ from telegram.request import HTTPXRequest
 from core import REACTIONS, Store, extract_urls, only_links
 from downloader import MAX_ALBUM_ITEMS, DownloadError, download, photo_has_music, read_album, render_music
 from healthcheck import HealthMarker
+from vk_bridge import VKBridge, VKConfig, VKJob
 
 LOG = logging.getLogger('reels_bot')
 HELP = ('Кидай ссылку на Instagram, kkinstagram.com, YouTube Shorts или TikTok — пришлю видео сюда.\n'
-        'TikTok: прямые ссылки и короткие vt.tiktok.com / vm.tiktok.com.\n'
+        'TikTok: видео и фотоальбомы с отдельной музыкой, прямые и короткие ссылки vt.tiktok.com / vm.tiktok.com.\n'
         'Если в Instagram нет видеопотока, попробую прислать фото без музыки. Исходная ссылка останется.\n'
         'Если найдена музыка, под фото будет кнопка «🎵 Сделать видео» (до 30 секунд).\n'
         'Карусели пришлю альбомами; доступную музыку — отдельным аудиосообщением.\n'
@@ -30,6 +31,7 @@ HELP = ('Кидай ссылку на Instagram, kkinstagram.com, YouTube Shorts
         '/autodelete on - удалять сообщения, состоящие только из ссылок\n'
         '/autodelete off - сохранять исходные сообщения (по умолчанию)\n'
         '/status - состояние и номер чата\n\n'
+        'Мост ВК (если включён): /vk_link — привязать беседу, /vk_links — связи, /vk_links off — отключить.\n\n'
         'Удаление настраивают только администраторы группы. '
         'Для чтения ссылок отключи Privacy Mode в BotFather и заново добавь бота '
         'или назначь его администратором.')
@@ -120,6 +122,8 @@ class ReelsBot:
         self.active = set()
         self.workers = []
         self.reaction_lock = asyncio.Lock()
+        self.bridge = None
+        self.bridge_task = None
 
     def poll_succeeded(self):
         if self.health:
@@ -155,6 +159,62 @@ class ReelsBot:
             await update.effective_message.reply_text(
                 f'Бот работает.\nНомер чата: {chat}\nУдаление: {mode}'
                 f'\nВ обработке: {active}\nВ очереди: {queued}')
+
+    async def bridge_admin(self, update, context):
+        if not self.allowed(update) or not update.effective_user or not update.effective_message:
+            return False
+        chat = update.effective_chat
+        if chat.type == 'private':
+            return chat.id == update.effective_user.id
+        try:
+            member = await context.bot.get_chat_member(chat.id, update.effective_user.id)
+            return member.status in ('creator', 'administrator') and not update.effective_message.sender_chat
+        except TelegramError:
+            return False
+
+    async def vk_link(self, update, context):
+        if not await self.bridge_admin(update, context):
+            if self.allowed(update):
+                await update.effective_message.reply_text('Связи ВК настраивает администратор чата от своего имени.')
+            return
+        if not self.bridge:
+            await update.effective_message.reply_text('Мост ВК выключен. Нужны VK_GROUP_TOKEN, VK_GROUP_ID и VK_ALLOWED_USER_IDS в .env.')
+            return
+        message = update.effective_message
+        topic = message.message_thread_id or 0
+        code = self.bridge.store.code(message.chat_id, topic)
+        try:
+            await context.bot.send_message(chat_id=update.effective_user.id,
+                text=f'Связь ВК → Telegram: чат {message.chat_id}, тема {topic or "основная"}.\n'
+                     f'В течение 10 минут отправь боту в нужной беседе ВК:\n/tg_bind {code}\n'
+                     'Код одноразовый. Команду в ВК примем только от разрешённых VK_ALLOWED_USER_IDS.')
+        except TelegramError:
+            await message.reply_text('Сначала открой личку с этим ботом и нажми /start, затем повтори /vk_link в нужном чате.')
+            return
+        await message.reply_text('Одноразовый код отправлен тебе в личку. Настраивается только ВК → этот чат/тема.')
+
+    async def vk_links(self, update, context):
+        if not await self.bridge_admin(update, context):
+            return
+        if not self.bridge:
+            await update.effective_message.reply_text('Мост ВК выключен.')
+            return
+        message = update.effective_message
+        topic = message.message_thread_id or 0
+        if context.args == ['off']:
+            self.bridge.store.unlink(message.chat_id, topic)
+            await message.reply_text('Связи ВК с этим чатом/темой удалены; ожидающие задания отменятся. Уже отправляемое видео может успеть прийти.')
+            return
+        peers = [str(row[0]) for row in self.store.db.execute(
+            'SELECT peer FROM vk_routes WHERE group_id=? AND chat=? AND topic=?',
+            (self.bridge.config.group, message.chat_id, topic))]
+        uncertain = self.store.db.execute("SELECT count(*) FROM vk_jobs WHERE group_id=? AND chat=? AND topic=? AND status='uncertain'",
+                                          (self.bridge.config.group, message.chat_id, topic)).fetchone()[0]
+        await message.reply_text(f'Чат Telegram: {message.chat_id}; тема: {topic}.\n'
+            f'ВК подключён: {"да" if self.bridge.ready else "нет"}.\n'
+            f'Источники ВК: {", ".join(peers) or "нет"}.\n'
+            f'Доставок без подтверждения: {uncertain} (проверь чат перед повтором).\n'
+            '/vk_links off — отключить связи этой темы.')
 
     async def auto_delete(self, update, context):
         if not self.allowed(update):
@@ -445,7 +505,9 @@ class ReelsBot:
             key = job.key
             self.active.add(key)
             try:
-                if isinstance(job, MusicJob):
+                if isinstance(job, VKJob):
+                    await self.bridge.process(job, app.bot)
+                elif isinstance(job, MusicJob):
                     await self.process_music(job, app.bot)
                 else:
                     await self.process(job, app.bot)
@@ -463,6 +525,8 @@ class ReelsBot:
                 self.active.discard(key)
                 self.pending.discard(key)
                 self.queue.task_done()
+                if self.bridge:
+                    self.bridge.pump()
 
     async def react(self, update, context):
         query = update.callback_query
@@ -485,15 +549,23 @@ class ReelsBot:
 
     async def initialize(self, app):
         await app.bot.set_my_commands([BotCommand('start', 'Как пользоваться'),
-                                      BotCommand('status', 'Состояние бота'),
-                                      BotCommand('autodelete', 'Удаление ссылок: on или off')])
+                                       BotCommand('status', 'Состояние бота'),
+                                       BotCommand('autodelete', 'Удаление ссылок: on или off'),
+                                       BotCommand('vk_link', 'Привязать ВК к этому чату (админ)'),
+                                       BotCommand('vk_links', 'Связи ВК с этим чатом (админ)')])
         self.workers = [asyncio.create_task(self.worker(app))]
+        if self.bridge:
+            self.bridge.pump()
+            self.bridge_task = asyncio.create_task(self.bridge.run())
         LOG.info('Bot started: workers=1 queue=%s', self.queue.maxsize)
         if self.cookies and not self.allowed_chats:
             LOG.warning('Instagram cookies enabled without ALLOWED_CHAT_IDS; restrict access to trusted chats')
 
     async def stop(self, app):
         self.poll_failed()
+        if self.bridge_task:
+            self.bridge_task.cancel()
+            await asyncio.gather(self.bridge_task, return_exceptions=True)
         for worker in self.workers:
             worker.cancel()
         await asyncio.gather(*self.workers, return_exceptions=True)
@@ -519,6 +591,13 @@ def main():
     except ValueError:
         raise SystemExit('ALLOWED_CHAT_IDS должен содержать номера чатов через запятую.') from None
     service = ReelsBot(Store(os.getenv('DATABASE_PATH', 'data/bot.sqlite3')), allowed, cookies, health)
+    try:
+        vk_config = VKConfig.from_env()
+    except ValueError as exc:
+        service.store.close()
+        raise SystemExit(str(exc)) from None
+    if vk_config:
+        service.bridge = VKBridge(service, vk_config)
     polling = PollingRequest(service, connection_pool_size=1, connect_timeout=30, read_timeout=30,
                              pool_timeout=30)
     app = (Application.builder().token(token).concurrent_updates(2).connection_pool_size(4)
@@ -530,6 +609,8 @@ def main():
     app.add_handler(CommandHandler(['start', 'help'], service.start))
     app.add_handler(CommandHandler('status', service.status))
     app.add_handler(CommandHandler('autodelete', service.auto_delete))
+    app.add_handler(CommandHandler('vk_link', service.vk_link))
+    app.add_handler(CommandHandler('vk_links', service.vk_links))
     app.add_handler(CallbackQueryHandler(service.react, pattern=r'^r:[0-3]$'))
     app.add_handler(CallbackQueryHandler(service.make_music, pattern=r'^music$'))
     app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, service.receive))
