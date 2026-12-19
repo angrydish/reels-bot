@@ -15,7 +15,7 @@
 | `caddy` | `ghcr.io/angrydish/reels-bot-caddy` | `latest`, `v2.7.0` |
 
 - **Сборка:** `docker compose up -d --build --pull never`. Доступ к приватным пакетам не нужен. Docker может скачать базовые образы для сборки.
-- **Готовые образы:** Linux amd64, `docker login ghcr.io` с `read:packages` и доступом к нужным пакетам. Выполни `docker compose pull && docker compose up -d --no-build --pull never`. Для отдельного сервиса, например Web: `docker compose pull web && docker compose up -d --no-deps --no-build --pull never web` при работающем боте.
+- **Готовые образы:** Linux amd64. Для публичных пакетов вход не нужен, для приватных нужен `docker login ghcr.io` с `read:packages`. Выполни `docker compose pull && docker compose up -d --no-build --pull never`. Для отдельного сервиса, например Web: `docker compose pull web && docker compose up -d --no-deps --no-build --pull never web` при работающем боте.
 
 Сборка и загрузка заменяют одни и те же локальные теги `latest`. Обычный `up` может запросить `latest` в реестре. Для применения настроек с текущими локальными образами используй `docker compose up -d --no-build --pull never`. Для отключения Mini App сначала выполни `docker compose down` со старым `.env`, затем выставь `VIDIK_ENABLED=false` и запусти снова. После замены токена бота пересоздай все сервисы с `--force-recreate`.
 
@@ -27,7 +27,7 @@
 
 ### На компьютере (Linux/WSL, Git, Python 3, Docker с Buildx и Compose, GitHub CLI)
 
-Один раз: `docker login ghcr.io -u angrydish` с classic PAT `write:packages` через запрос пароля. Для GitHub Release используется отдельная авторизация `gh auth login` с доступом к приватному репозиторию. Если `gh` уже авторизован, но не видит пакет, выполни `gh auth refresh -h github.com -s read:packages`: это позволяет проверить, что пакет приватный. Секреты в репозитории и аргументах команд не нужны.
+Один раз: `docker login ghcr.io -u angrydish` с classic PAT `write:packages` через запрос пароля. Для GitHub Release используется отдельная авторизация `gh auth login` с доступом к репозиторию. Если `gh` уже авторизован, но не видит пакет, выполни `gh auth refresh -h github.com -s read:packages`. Секреты в репозитории и аргументах команд не нужны.
 
 1. В ветке обнови `VERSION` и `CHANGELOG.md`, сделай коммит с Conventional Commit заголовком. `./release.sh --check` на чистой ветке собирает Linux/amd64 из `git archive`, проверяет метаданные, запускает тесты с лимитами и пробный запуск/откат в отдельном проекте без сети. Обращения к Docker Hub и источникам зависимостей при сборке возможны.
 2. После squash merge PR в `main` выполни на ПК:
@@ -38,7 +38,7 @@ git pull --ff-only origin main
 ./release.sh
 ```
 
-Скрипт проверяет актуальность `main`, связь с PR, приватность пакета и включённые immutable releases. Публикует проверенный образ `ghcr.io/angrydish/reels-bot:vX.Y.Z` и GitHub Release. Выводит команду VPS с точным digest. При повторном запуске существующий образ скачивается и заново проверяется, чужой commit под тем же тегом отклоняется. Запускай публикацию с одного ПК; не включай параллельно release workflow. Публикация не перезапускает VPS.
+Скрипт проверяет актуальность `main`, связь с PR, видимость репозитория и трёх пакетов, а также включённые immutable releases. Публичные пакеты разрешены только для публичного репозитория. При повторном запуске существующий образ скачивается и заново проверяется, чужой commit под тем же тегом отклоняется. Запускай публикацию с одного ПК; не включай параллельно release workflow. Публикация не перезапускает VPS.
 
 ### На уже настроенной VPS
 
