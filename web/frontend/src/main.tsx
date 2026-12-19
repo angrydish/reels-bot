@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Bookmark, Clapperboard, CircleUserRound, Dices, Music2, Pause, Play, Trophy, Volume2, VolumeX } from 'lucide-react'
 import './style.css'
-import { Reaction } from './Reaction'
+import { demoVoters, Profile, reactions, VoteButton, Voters } from './Voters'
 
 type MiniApp = {
   ready(): void
@@ -21,11 +21,10 @@ const posts = [
   {id: 1, author: 'Лера', title: 'Режим «Не беспокоить»', src: '/night.m4a',
     poster: '/cat0.jpg', slides: ['/cat0.jpg', '/cat1.jpg'], votes: [9, 32, 7, 0]},
 ]
-const reactions = ['🔥', '😂', '❤️', '💩']
 const tabs = ['Лента', 'Рейтинг', 'Избранное', 'Профиль']
 const icons = [Clapperboard, Trophy, Bookmark, CircleUserRound]
 type Post = typeof posts[number]
-type Actions = {saved: boolean, vote: number, save(): void, react(i: number): void}
+type Actions = {saved: boolean, vote: number, save(): void, react(i: number): void, inspect(i: number): void}
 const time = (t: number) => `0:${String(Math.floor(t)).padStart(2, '0')}`
 
 function Card({post, active, muted, toggleSound, actions}: {
@@ -80,8 +79,8 @@ function Card({post, active, muted, toggleSound, actions}: {
     <aside>
       {reactions.map((emoji,i) => {
         const count = post.votes[i]+Number(actions.vote === i)
-        return <button key={emoji} aria-pressed={actions.vote === i} aria-label={`${emoji} ${count}`}
-          onClick={() => actions.react(i)}><span><Reaction index={i}/></span>{count}</button>
+        return <VoteButton key={emoji} index={i} count={count} selected={actions.vote === i}
+          onVote={() => actions.react(i)} onInspect={() => actions.inspect(i)}/>
       })}
       <button onClick={actions.save} aria-pressed={actions.saved} aria-label="Сохранить">
         <Bookmark fill={actions.saved ? 'currentColor' : 'none'}/>
@@ -89,6 +88,9 @@ function Card({post, active, muted, toggleSound, actions}: {
     </aside>
     <section>
       <strong><b>{post.author[0]}</b>{post.author}</strong>
+      <button className="allVotes" onClick={() => actions.inspect(-1)}>
+        {post.votes.reduce((a,b)=>a+b)+Number(actions.vote !== -1)} · Кто голосовал?
+      </button>
       <p>{post.title}</p>
       <small><Music2 size={14}/> Ночной маршрут · Видик</small>
     </section>
@@ -114,8 +116,10 @@ function App() {
   const [muted, setMuted] = useState(true)
   const [votes, setVotes] = useState(posts.map(() => -1))
   const [saved, setSaved] = useState(posts.map(() => false))
+  const [sheet, setSheet] = useState<{id:number, filter:number} | null>(null)
+  const people = posts.map(p => ({author: p.author, voters: demoVoters(p.votes, votes[p.id], p.id)}))
   const feed = useRef<HTMLDivElement>(null)
-  const score = (p: Post) => p.votes.reduce((a,b) => a+b) + Number(votes[p.id] !== -1)
+  const score = (p: Post) => people[p.id].voters.length
   const ranked = [...posts].sort((a,b) => score(b)-score(a))
   const order = best ? ranked : posts
   function open(i: number) {
@@ -135,6 +139,7 @@ function App() {
           {order.map(post => <Card key={post.id} post={post} active={order[index] === post}
             muted={muted} toggleSound={() => setMuted(!muted)} actions={{
               saved: saved[post.id], vote: votes[post.id],
+              inspect: filter => setSheet({id:post.id, filter}),
               save: () => setSaved(saved.map((v,i) => i === post.id ? !v : v)),
               react: n => setVotes(votes.map((v,i) => i === post.id ? (v === n ? -1 : n) : v)),
             }}/>)}
@@ -146,8 +151,7 @@ function App() {
         </header>
       </> : <div className="page">
         <em>Демо</em><h1>{tabs[tab]}</h1>
-        {tab === 3 && <><h2>Гость</h2><p>Мои реакции: {votes.filter(v=>v!==-1).length} · Сохранено: {saved.filter(Boolean).length}</p>
-          <p>Это пробная лента. Голоса и закладки действуют до перезагрузки страницы.</p></>}
+        {tab === 3 && <Profile posts={people} saved={saved.filter(Boolean).length}/>}
         {tab === 2 && !saved.some(Boolean) && <p>Нажми на закладку в ленте, чтобы добавить сюда первый мем.</p>}
         {tab !== 3 && ranked.filter(p => tab === 1 || saved[p.id]).map((p,i) =>
           <button key={p.id} onClick={() => open(order.indexOf(p))}>
@@ -158,6 +162,7 @@ function App() {
     </div>
     <nav>{icons.map((Icon,i) => <button key={i} aria-pressed={tab===i}
       onClick={() => i === 0 ? open(0) : setTab(i)}><Icon size={22}/>{tabs[i]}</button>)}</nav>
+    {sheet && <Voters posts={people} id={sheet.id} initial={sheet.filter} close={() => setSheet(null)}/>}
   </main>
 }
 
