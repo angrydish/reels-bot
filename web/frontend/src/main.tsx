@@ -1,6 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { Bookmark, ChevronDown, Clapperboard, CircleUserRound, Dices, MessagesSquare, Music2, Pause, Play, Trophy, Volume2, VolumeX } from 'lucide-react'
+import { Bookmark, ChevronDown, Clapperboard, CircleUserRound, Dices, Maximize, MessagesSquare, Minimize, Music2, Play, Trophy, Volume2, VolumeX } from 'lucide-react'
 import './style.css'
 import { demoVoters, Profile, reactions, VoteButton, Voters } from './Voters'
 
@@ -9,11 +9,19 @@ type MiniApp = {
   expand(): void
   isVersionAtLeast(version: string): boolean
   disableVerticalSwipes(): void
+  platform: string
+  isFullscreen?: boolean
+  requestFullscreen?(): void
+  setHeaderColor(color: string): void
 }
 const telegram = (window as Window & { Telegram?: {WebApp: MiniApp} }).Telegram?.WebApp
 telegram?.ready()
 telegram?.expand()
 if (telegram?.isVersionAtLeast('7.7')) telegram.disableVerticalSwipes()
+if (telegram?.isVersionAtLeast('8.0') && ['android', 'android_x', 'ios'].includes(telegram.platform)) {
+  telegram.setHeaderColor('#101114')
+  if (!telegram.isFullscreen) telegram.requestFullscreen?.()
+}
 
 const chats = [
   {id: 'work', name: 'После работы'},
@@ -63,7 +71,7 @@ function Card({post, active, muted, toggleSound, actions}: {
     if (media.current?.paused) play()
     else media.current?.pause()
   }
-  return <article aria-label={post.title}>
+  return <article aria-label={post.title} style={{'--poster': `url("${post.slides[slide] ?? post.poster}")`} as React.CSSProperties}>
     <video ref={media} muted={muted} loop playsInline preload="none" src={post.src}
       poster={post.poster} className={album ? 'soundtrack' : ''}
       onTimeUpdate={e => setElapsed(e.currentTarget.currentTime)}
@@ -96,15 +104,12 @@ function Card({post, active, muted, toggleSound, actions}: {
     </aside>
     <section>
       <strong><b>{post.author[0]}</b>{post.author}<small>· {post.chat.name}</small></strong>
-      <button className="allVotes" onClick={() => actions.inspect(-1)}>
-        {post.votes.reduce((a,b)=>a+b)+Number(actions.vote !== -1)} · Кто голосовал?
-      </button>
       <p>{post.title}</p>
       <small><Music2 size={14}/> Ночной маршрут · Видик</small>
     </section>
     <footer>
-      <button onClick={toggle} aria-label={playing ? 'Остановить' : 'Запустить'}>{playing ? <Pause/> : <Play/>}</button>
       <input type="range" min="0" max={duration || 1} step=".01" value={elapsed}
+        style={{'--progress': `${duration ? elapsed/duration*100 : 0}%`} as React.CSSProperties}
         aria-label="Перемотка" onChange={e => { if (duration) media.current!.currentTime = Number(e.target.value) }}/>
       <small>{time(elapsed)}</small>
       <button aria-label="Звук" aria-pressed={!muted} onClick={() => {
@@ -123,6 +128,7 @@ function App() {
   const [best, setBest] = useState(false)
   const [index, setIndex] = useState(0)
   const [muted, setMuted] = useState(true)
+  const [clean, setClean] = useState(false)
   const [votes, setVotes] = useState(posts.map(() => -1))
   const [saved, setSaved] = useState(posts.map(() => false))
   const [sheet, setSheet] = useState<{id:number, filter:number} | null>(null)
@@ -130,6 +136,19 @@ function App() {
   const people = visible.map(p => ({id: p.id, author: p.author, voters: demoVoters(p.votes, votes[p.id], p.id)}))
   const savedCount = visible.filter(p => saved[p.id]).length
   const feed = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const el = feed.current
+    if (!el) return
+    let height = el.clientHeight
+    const resize = new ResizeObserver(() => {
+      if (height === el.clientHeight) return
+      const current = Math.round(el.scrollTop / height)
+      height = el.clientHeight
+      el.scrollTop = current * height
+    })
+    resize.observe(el)
+    return () => resize.disconnect()
+  }, [tab, chat])
   const score = (p: Post) => p.votes.reduce((a,b) => a+b) + Number(votes[p.id] !== -1)
   const ranked = [...visible].sort((a,b) => score(b)-score(a))
   const authors = new Map<string, number>()
@@ -142,11 +161,11 @@ function App() {
       if (feed.current) feed.current.scrollTop = feed.current.clientHeight * i
     })
   }
-  return <main>
+  return <main className={clean ? 'clean' : ''}>
     <div className="viewport">
       <label className={`scope ${tab === 0 ? 'onFeed' : ''}`}>
         <MessagesSquare size={16}/>
-        {chats.find(c => c.id === chat)?.name ?? 'Все беседы'}
+        <span>{chats.find(c => c.id === chat)?.name ?? 'Все беседы'}</span>
         <ChevronDown size={16}/>
         <select aria-label="Беседа" value={chat} onChange={e => {
           setChat(e.target.value)
@@ -170,12 +189,14 @@ function App() {
               react: n => setVotes(votes.map((v,i) => i === post.id ? (v === n ? -1 : n) : v)),
             }}/>)}
         </div>
-        <header><em>Демо</em>
+        <header>
           {['Новые','Лучшие'].map((title,i) => <button key={title} aria-pressed={best === !!i}
             onClick={() => {setBest(!!i); open(0)}}>{title}</button>)}
           <button aria-label="Случайный пост" disabled={order.length < 2}
             onClick={() => open((index+1+Math.floor(Math.random()*(order.length-1)))%order.length)}><Dices/></button>
         </header>
+        <button className="focusToggle" aria-label={clean ? 'Показать панели' : 'Скрыть панели'}
+          onClick={() => setClean(!clean)}>{clean ? <Minimize size={19}/> : <Maximize size={19}/>}</button>
       </> : <div className="page" key={`${tab}-${chat}`}>
         <em>Демо</em><h1>{tabs[tab]}</h1>
         {tab === 1 && <>
