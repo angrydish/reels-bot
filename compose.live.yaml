@@ -1,0 +1,19 @@
+# Overlay for compose.preview.yaml. Keep the two installations mutually exclusive.
+services:
+  web:
+    image: ${VIDIK_WEB_IMAGE:?Set VIDIK_WEB_IMAGE}
+    environment:
+      VIDIK_MODE: live
+      VIDIK_CHAT_IDS: ${VIDIK_CHAT_IDS:?Set VIDIK_CHAT_IDS}
+    volumes:
+      - type: bind
+        source: ${VIDIK_DATA:?Set VIDIK_DATA to the bot data directory}
+        target: /data
+        bind:
+          create_host_path: false
+    secrets: [bot_token]
+  caddy:
+    image: ${VIDIK_CADDY_IMAGE:?Set VIDIK_CADDY_IMAGE}
+secrets:
+  bot_token:
+    file: ./secrets/bot_token

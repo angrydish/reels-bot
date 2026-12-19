@@ -147,15 +147,18 @@ def merged_pr(api, sha):
     return matches[0]
 
 
-def registry_image(version, actor, token, open_url=urlopen):
+def registry_image(version, actor, token, open_url=urlopen, *, component=''):
     version_tuple(version)
+    if component not in ('', 'web', 'caddy'):
+        raise ReleaseError('Unknown component')
+    suffix = '-' + component if component else ''
     auth = base64.b64encode((actor + ':' + token).encode()).decode()
     query = urlencode({'service': 'ghcr.io', 'scope': 'repository:' + REPO + ':pull'})
     request = Request('https://ghcr.io/token?' + query, headers={'Authorization': 'Basic ' + auth})
     try:
         with open_url(request, timeout=30) as response:
             bearer = json.loads(response.read(65536))['token']
-        request = Request('https://ghcr.io/v2/' + REPO + '/manifests/v' + version, method='HEAD',
+        request = Request('https://ghcr.io/v2/' + REPO + '/manifests/v' + version + suffix, method='HEAD',
             headers={'Authorization': 'Bearer ' + bearer,
                      'Accept': ', '.join(('application/vnd.oci.image.manifest.v1+json',
                          'application/vnd.oci.image.index.v1+json', 'application/vnd.docker.distribution.manifest.v2+json',

@@ -9,7 +9,7 @@ FROM python:3.12-slim-bookworm
 WORKDIR /app
 COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY backend/main.py .
+COPY backend/*.py ./
 COPY --from=ui /ui/dist ./static
 USER 65534:65534
 ENV PYTHONDONTWRITEBYTECODE=1

@@ -73,6 +73,11 @@ nav button { flex: 1; height: 50px; flex-direction: column; color: #9c9ba5; font
 .page button { width: 100%; background: #202127; gap: 14px; padding: 14px; margin-bottom: 12px; border-radius: 16px; justify-content: flex-start; text-align: left; }
 .page img { width: 64px; height: 96px; object-fit: cover; border-radius: 9px; }
 .page b { flex-shrink: 0; }
+.empty { display: grid; place-items: center; padding: 28px; height: 100%; text-align: center; }
+.page select { background: #212228; color: white; padding: 8px; border-radius: 12px; margin-bottom: 12px; }
+.person img { border-radius: 50%; }
+a { pointer-events: auto; color: var(--accent); text-decoration: none; font-size: 14px; }
+section strong, .voters li button, .leaders p { overflow-wrap: anywhere; }
 .page p { color: #c4c4ca; }
 @media (max-height: 580px) {
   aside { gap: 2px; bottom: 54px; }

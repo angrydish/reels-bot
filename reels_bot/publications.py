@@ -30,9 +30,15 @@ class Publications:
     def __init__(self, db, chats):
         self.db = db
         self.chats = frozenset(chats)
+        if db is None:
+            return
         if not self.chats:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='vidik_groups'").fetchone():
+                with db:
+                    db.execute('DELETE FROM vidik_groups')
             return
         db.executescript('''
+            CREATE TABLE IF NOT EXISTS vidik_groups(chat INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS publications(
                 id INTEGER PRIMARY KEY, chat INTEGER NOT NULL, chat_title TEXT, topic INTEGER,
                 message INTEGER NOT NULL, source INTEGER NOT NULL, published INTEGER NOT NULL,
@@ -46,7 +52,14 @@ class Publications:
             CREATE TABLE IF NOT EXISTS participants(
                 chat INTEGER NOT NULL, user INTEGER NOT NULL, name TEXT NOT NULL, username TEXT,
                 PRIMARY KEY(chat,user));
+            CREATE TABLE IF NOT EXISTS keyboard_updates(
+                chat INTEGER, message INTEGER, revision INTEGER, PRIMARY KEY(chat,message));
+            CREATE TABLE IF NOT EXISTS bookmarks(
+                user INTEGER, publication INTEGER, PRIMARY KEY(user,publication));
         ''')
+        with db:
+            db.execute('DELETE FROM vidik_groups')
+            db.executemany('INSERT INTO vidik_groups VALUES (?)', [(chat,) for chat in self.chats])
 
     def participant(self, chat, user):
         if chat not in self.chats or not getattr(user, 'full_name', None):

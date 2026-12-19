@@ -1,0 +1,129 @@
+import hashlib
+import hmac
+import json
+import os
+import sqlite3
+import time
+import unittest
+from types import SimpleNamespace
+from urllib.parse import urlencode
+
+import httpx
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from live import Telegram, configure
+from reels_bot.core import Store
+from reels_bot.publications import Publications
+
+
+class API(unittest.TestCase):
+    def setUp(self):
+        os.environ['VIDIK_CHAT_IDS'] = '-101,-102'
+        self.store = Store(':memory:')
+        self.db = sqlite3.connect(':memory:', check_same_thread=False)
+        self.store.db.backup(self.db)
+        self.store.close()
+        self.store.db = self.db
+        self.db.row_factory = sqlite3.Row
+        archive = Publications(self.db, [-101, -102])
+        for i, chat in enumerate([-101, -102, -101], 1):
+            author = SimpleNamespace(id=i, full_name='Аня')
+            message = SimpleNamespace(chat_id=chat, message_id=10+i, sender_chat=None, from_user=author)
+            self.store.register(chat, i)
+            archive.save(message, i, 'https://www.instagram.com/p/Example/', 'Аня',
+                         [{'kind':'video','file_id':'private-file'}])
+        self.allowed = {-101}
+        self.calls = []
+        self.tg = Telegram('test-only')
+        self.tg.client = httpx.AsyncClient(base_url='https://api.telegram.org',
+                                           transport=httpx.MockTransport(self.transport))
+        app = FastAPI()
+        configure(app, telegram=self.tg, database=self.db)
+        self.client = TestClient(app, base_url='https://vidik.example', headers={'X-Vidik':'1'})
+        self.addCleanup(self.client.close)
+        self.addCleanup(self.store.close)
+
+    def transport(self, request):
+        method = request.url.path.split('/')[-1]
+        self.calls.append(method)
+        if method == 'getChatMember':
+            data = json.loads(request.content)
+            result = {'status': 'member' if data['chat_id'] in self.allowed else 'left'}
+        elif method == 'getFile':
+            result = {'file_path':'files/clip.mp4'}
+        else:
+            self.assertEqual(method, 'clip.mp4')
+            self.assertEqual(request.headers['range'], 'bytes=2-4')
+            return httpx.Response(206, stream=httpx.ByteStream(b'abc'), headers={'Content-Range':'bytes 2-4/10'})
+        return httpx.Response(200, json={'ok': True, 'result':result})
+
+    def login(self, uid=1, age=0, suffix=''):
+        values = {'user':json.dumps({'id':uid,'first_name':'Аня'}), 'auth_date':str(int(time.time())-age)}
+        data = '\n'.join(f'{k}={v}' for k,v in sorted(values.items()))
+        key = hmac.new(b'WebAppData', self.tg.token.encode(), hashlib.sha256).digest()
+        values['hash'] = hmac.new(key, data.encode(), hashlib.sha256).hexdigest()
+        return self.client.post('/api/session', headers={'X-Telegram-Init-Data':urlencode(values)+suffix})
+
+    def test_signed_login_and_revocation(self):
+        self.assertEqual(self.client.get('/api/feed').status_code, 401)
+        self.assertEqual(self.login(age=650).status_code, 401)
+        self.assertEqual(self.login(suffix='&user=other').status_code, 401)
+        self.assertEqual(self.login(suffix='&extra=1').status_code, 401)
+        self.assertEqual(self.login().status_code, 200)
+        self.assertEqual(self.client.get('/api/feed?chat=-102').status_code, 403)
+        feed = self.client.get('/api/feed')
+        self.assertNotIn('private-file', feed.text)
+        self.assertEqual([p['id'] for p in feed.json()['posts']], [3,1])
+        self.assertEqual(self.client.get('/api/posts/2/voters').status_code, 404)
+        self.allowed.clear()
+        for endpoint in ('voters','media/0','avatar/1'):
+            self.assertEqual(self.client.get('/api/posts/1/'+endpoint).status_code,404)
+        self.assertEqual(self.client.post('/api/posts/1/vote?reaction=1').status_code,404)
+        self.assertNotIn('getFile', self.calls)
+        self.allowed.add(-101)
+        Publications(self.db, [])
+        self.assertEqual(self.client.get('/api/feed').status_code,403)
+
+    def test_range_proxy(self):
+        self.login()
+        response = self.client.get('/api/posts/1/media/0', headers={'Range':'bytes=2-4'})
+        self.assertEqual(response.status_code,206)
+        self.assertEqual(response.headers['content-range'],'bytes 2-4/10')
+        self.assertEqual(response.content,b'abc')
+        self.assertEqual(response.headers['content-type'],'video/mp4')
+        self.db.execute('UPDATE attachments SET file_size=30000000')
+        self.assertEqual(self.client.get('/api/posts/1/media/0').status_code,413)
+        self.assertEqual(self.calls.count('getFile'),1)
+
+    def test_pagination_filters_before_limit(self):
+        self.login()
+        with self.db:
+            self.db.executemany('''INSERT INTO publications(chat,message,source,published,author,platform,url)
+                VALUES (?,?,?,1,'Автор','instagram','https://example.com')''',
+                [(-101 if i%2 else -102,i,i) for i in range(10,60)])
+        first = self.client.get('/api/feed').json()
+        last = self.client.get('/api/feed?offset=20').json()
+        self.assertTrue(first['more'])
+        self.assertFalse(last['more'])
+        posts = first['posts'] + last['posts']
+        self.assertEqual(len({p['id'] for p in posts}),27)
+        self.assertTrue(all(p['chat']['id']=='-101' for p in posts))
+        self.assertEqual(len(self.client.get('/api/feed?days=7').json()['posts']),2)
+
+    def test_votes_stats_and_private_bookmarks(self):
+        self.login()
+        self.client.post('/api/posts/3/bookmark?saved=true').raise_for_status()
+        self.client.post('/api/posts/3/vote?reaction=3').raise_for_status()
+        self.assertEqual(self.store.counts(-101,3),[0,0,0,1])
+        self.assertEqual(self.client.get('/api/stats').json()['metrics'],[0,1,1])
+        self.assertEqual(len(self.client.get('/api/feed?sort=saved').json()['posts']),1)
+        self.login(3)
+        stats = self.client.get('/api/stats').json()
+        self.assertEqual(stats['metrics'],[1,0,0])
+        self.assertEqual(stats['poop'],[['Аня',1]])
+        self.assertEqual(len(stats['authors']),2)
+        self.assertFalse(self.client.get('/api/feed?sort=saved').json()['posts'])
+        self.assertEqual(self.db.execute('SELECT count(*) FROM keyboard_updates').fetchone()[0],1)
+        self.store.toggle_vote(-101,3,1,2)
+        self.assertEqual(self.client.get('/api/posts/3/voters').json()[0]['reaction'],2)
