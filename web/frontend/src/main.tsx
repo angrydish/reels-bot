@@ -265,19 +265,27 @@ function App({user}: {user: User|null}) {
     ...visible.filter(p=>p.id!==selected.id)] : mode==='best' ? ranked : visible
   const current = order[index]?.id
   const [buffered,setBuffered] = useState<number>()
-  const [prefetch,setPrefetch] = useState<number>()
+  const [prefetch,setPrefetch] = useState<number[]>([])
+  const ahead = new Set<number>()
+  const depth = user ? user.preload ?? 1 : 0
+  for (let i=index+1; i<order.length && ahead.size<depth; i++) {
+    const file = order[i].files?.[0]
+    if (file?.kind==='video' && !file.large) ahead.add(i)
+  }
+  const upcoming = [...ahead].map(i=>order[i].id).join(',')
   useEffect(()=>{
     let timer:number
     function schedule() {
       clearTimeout(timer)
-      setPrefetch(undefined)
-      if (!document.hidden && tab===0 && user && current===buffered)
-        timer=window.setTimeout(()=>setPrefetch(current),350)
+      const ids = upcoming ? upcoming.split(',').map(Number) : []
+      if (document.hidden || tab!==0 || !user) { setPrefetch([]);return }
+      setPrefetch(previous=>previous.filter(id=>ids.includes(id)))
+      if (current===buffered) timer=window.setTimeout(()=>setPrefetch(ids),350)
     }
     schedule()
     document.addEventListener('visibilitychange',schedule)
     return ()=>{clearTimeout(timer);document.removeEventListener('visibilitychange',schedule)}
-  },[current,buffered,tab,user])
+  },[current,buffered,tab,user,upcoming])
   useEffect(()=>{
     if (!user || tab!==0 || !current) return
     const refresh = ()=>{ if (!document.hidden) void live.votes(current) }
@@ -318,9 +326,9 @@ function App({user}: {user: User|null}) {
         }}>
           {!order.length && <div className="empty">{live.error ? <Retry message={live.error}/> :
             live.loading ? 'Загружаем ленту…' : 'Пока нет публикаций'}</div>}
-          {order.map((post,i) => user && Math.abs(i-index)>1 ? <article key={post.id}/> :
+          {order.map((post,i) => user && Math.abs(i-index)>1 && !ahead.has(i) ? <article key={post.id}/> :
             <Card key={post.id} post={post} active={order[index] === post} progress={live.progress}
-            ready={()=>setBuffered(post.id)} preload={i===index+1 && prefetch===current}
+            ready={()=>setBuffered(post.id)} preload={ahead.has(i) && prefetch.includes(post.id)}
             sound={sound} actions={{
               saved: post.saved ?? saved[post.id], vote: post.vote ?? votes[post.id],
               inspect: async filter => {

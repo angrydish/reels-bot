@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 
-export type User = {id: number, name: string, username?: string}
+export type User = {id: number, name: string, username?: string, preload?:number}
 export type Voter = User & {reaction: number}
 export type Chat = {id: string, name: string}
 type FileInfo = {src: string, kind: string, large: boolean}

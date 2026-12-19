@@ -4,6 +4,7 @@
 .venv/
 __pycache__/
 data/
+media-cache/
 cookies*.txt
 secrets/
 *.sqlite3

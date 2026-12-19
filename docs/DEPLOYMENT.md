@@ -23,12 +23,12 @@ git pull --ff-only origin main
 
 Один раз под владельцем `/opt/reels-bot` войди в GHCR: `docker login ghcr.io -u angrydish`. Введи [отдельный classic PAT только с read:packages](https://github.com/settings/tokens/new?scopes=read:packages&description=reels-bot-vps) как пароль. При истечении токена повтори вход. Команды используют Docker CLI, Buildx, Compose и Python 3.
 
-Установи утилиту и единый Compose из проверенного checkout (пример для `v2.2.0` после публикации, можно также взять файлы из `reels-bot-v2.2.0-deploy.tar.gz` внутри GitHub Release):
+Установи утилиту и единый Compose из проверенного checkout (пример для `v2.5.0` после публикации, можно также взять файлы из `reels-bot-v2.5.0-deploy.tar.gz` внутри GitHub Release):
 
 ```bash
 cd /opt/reels-bot-src
-git fetch origin tag v2.2.0
-git switch --detach v2.2.0
+git fetch origin tag v2.5.0
+git switch --detach v2.5.0
 install -d -m 700 /opt/reels-bot/deploy
 install -m 600 deploy/deploy.py deploy/update.py /opt/reels-bot/deploy/
 install -m 644 deploy/compose.prod.yaml /opt/reels-bot/compose.prod.yaml
@@ -49,7 +49,7 @@ cd /opt/reels-bot
 
 ```bash
 cd /opt/reels-bot
-./update.sh 2.2.0
+./update.sh 2.5.0
 ./update.sh status
 ```
 

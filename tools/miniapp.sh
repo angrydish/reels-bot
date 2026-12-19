@@ -14,7 +14,7 @@ for part in "${parts[@]}"; do
       --label "io.vidik.component=$part" --label "io.vidik.version=$version" -t "$tag" "$part"
   fi
   if [[ "$part" == web ]]; then
-    docker run --rm --network none --read-only --memory=192m --cpus=0.5 --pids-limit=32 \
+    docker run --rm --network none --read-only --tmpfs /tmp:rw,size=8m,mode=1777 --memory=192m --cpus=0.5 --pids-limit=32 \
       -v "$PWD/web/tests:/tests:ro" -v "$PWD/reels_bot:/src/reels_bot:ro" -e PYTHONPATH=/src \
       "$tag" python -m unittest discover -s /tests
   else

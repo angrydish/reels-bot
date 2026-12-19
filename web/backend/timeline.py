@@ -18,7 +18,7 @@ def bounds(chats, days, history=False):
     return where + ' AND p.published>=?', (*chats, cutoff)
 
 
-def page(db, chats, uid, sort, offset, days, cursor=''):
+def page(db, chats, uid, sort, offset, days, cursor='', mt=False, disk=None):
     where, args = bounds(chats, days)
     join = 'FROM publications p LEFT JOIN playback h ON h.publication=p.id AND h.user=?'
     unseen = db.execute(f'SELECT count(*) {join} WHERE {where} AND h.watched IS NULL',
@@ -59,10 +59,11 @@ def page(db, chats, uid, sort, offset, days, cursor=''):
     posts = []
     for row in rows[:limit]:
         pid = row['id']
-        media = db.execute('SELECT position,kind,file_size FROM attachments WHERE publication=? ORDER BY position',
+        media = db.execute('SELECT position,kind,file_size,file_id FROM attachments WHERE publication=? ORDER BY position',
                            (pid,))
         files = [{'kind': m['kind'], 'src': f"/api/posts/{pid}/media/{m['position']}",
-                  'large': (m['file_size'] or 0) > 20 * 1024**2} for m in media]
+                  'large': (m['file_size'] or 0) > 20 * 1024**2 and not mt and not (
+                      disk and disk.limit and disk.path(m['file_id']).is_file())} for m in media]
         chat = str(row['chat'])
         link = f"https://t.me/c/{chat[4:]}/{row['message']}" if chat.startswith('-100') else row['url']
         posts.append(dict(id=pid, author=row['author'], authorId=row['author_id'],

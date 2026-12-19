@@ -29,7 +29,7 @@ async function check(browser) {
         logins++
         if (rejectLogin) return route.fulfill({status:401,json:{detail:'expired_init'}})
         if (route.request().headers()['x-telegram-init-data']!=='test-only') return route.abort()
-        return reply({id:123,name:'Нина'})
+        return reply({id:123,name:'Нина',preload:2})
       case '/api/feed':
         feeds.push(url.searchParams.get('sort'))
         return reply({posts,unseen:3,cursor:'',more:false,chats:[chat]})
@@ -45,12 +45,14 @@ async function check(browser) {
   })
   await page.goto(origin+'/#tgWebAppData=test-only')
   await page.locator('#boot').waitFor()
-  await page.waitForFunction(()=>document.querySelectorAll('video')[1]?.buffered.length)
+  await page.waitForFunction(()=>document.querySelectorAll('video')[1]?.buffered.length &&
+    document.querySelectorAll('video')[2]?.buffered.length)
   assert.equal(feeds[0], 'personal')
   assert.equal(health,2)
   assert.equal(sdk,2)
   assert.deepEqual(external,[])
-  const [current, next] = await page.locator('video').elementHandles()
+  const [current, next, third] = await page.locator('video').elementHandles()
+  assert(await third.evaluate(el=>el.paused && el.currentTime===0))
   assert(await current.evaluate(el=>!el.muted && !el.paused))
   const first = page.locator('article').first()
   await first.getByLabel('Громкость').fill('37')
