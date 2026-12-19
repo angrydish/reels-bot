@@ -20,7 +20,8 @@ PY
     docker tag "$existing" "$tag"
     test "$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$tag")" = "$GITHUB_SHA"
   else
-    docker build --label "org.opencontainers.image.revision=${GITHUB_SHA:-local}" -t "$tag" "$part"
+    docker build --label "org.opencontainers.image.revision=${GITHUB_SHA:-local}" \
+      --label "io.vidik.component=$part" --label "io.vidik.version=$version" -t "$tag" "$part"
   fi
   if [[ "$part" == web ]]; then
     docker run --rm --network none --read-only --memory=192m --cpus=0.5 --pids-limit=32 \
