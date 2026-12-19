@@ -23,20 +23,21 @@ git pull --ff-only origin main
 
 Один раз под владельцем `/opt/reels-bot` войди в GHCR: `docker login ghcr.io -u angrydish`. Введи [отдельный classic PAT только с read:packages](https://github.com/settings/tokens/new?scopes=read:packages&description=reels-bot-vps) как пароль. При истечении токена повтори вход. Команды используют Docker CLI, Buildx, Compose и Python 3.
 
-Установи три файла из проверенного checkout (пример для `v2.1.0` после публикации, можно также взять их из `reels-bot-v2.1.0-deploy.tar.gz` внутри GitHub Release):
+Установи утилиту и единый Compose из проверенного checkout (пример для `v2.2.0` после публикации, можно также взять файлы из `reels-bot-v2.2.0-deploy.tar.gz` внутри GitHub Release):
 
 ```bash
 cd /opt/reels-bot-src
-git fetch origin tag v2.1.0
-git switch --detach v2.1.0
+git fetch origin tag v2.2.0
+git switch --detach v2.2.0
 install -d -m 700 /opt/reels-bot/deploy
 install -m 600 deploy/deploy.py deploy/update.py /opt/reels-bot/deploy/
+install -m 644 deploy/compose.prod.yaml /opt/reels-bot/compose.prod.yaml
 install -m 700 update.sh /opt/reels-bot/
 cd /opt/reels-bot
 ./update.sh status
 ```
 
-Проект на VPS уже содержит `compose.prod.yaml`, `.env`, `data/`, `tmp/`, `secrets/`. Переноси только эти три файла утилиты, не распаковывай архив поверх рабочего каталога. Для дальнейших запусков исходники на VPS не нужны. При изменениях самой утилиты обнови её файлы из нового выпуска.
+Проект на VPS уже содержит `.env`, `data/`, `tmp/`, `secrets/`. Не распаковывай архив поверх рабочего каталога. Если редактировал Compose вручную, сохрани локальные настройки. Для дальнейших запусков исходники на VPS не нужны.
 
 - Установка: выполни команду с digest из GitHub Release. Короткая форма `./update.sh 1.2.1` сама разрешает тег в digest через GHCR, но не сверяет его с GitHub Release. Обе формы скачивают по digest до остановки бота, проверяют версию, архитектуру, источник и healthcheck. Требуется 2 ГиБ свободного места перед pull.
 - `./update.sh status` показывает фактический образ, версию, здоровье, перезапуски и доступный откат. Если `1.2.0` ставилась вручную и старый `.deployment/current.json` не соответствует контейнеру, до первого успешного обновления будет `no matching local record`.
@@ -44,20 +45,15 @@ cd /opt/reels-bot
 
 ### Обновление вместе с Mini App
 
-Без `miniapp.path` утилита работает только с ботом. Для уже работающего **live**-проекта `vidik-preview` установи три файла утилиты версии 2.1.0 или новее, как показано выше. Один раз укажи абсолютный путь к отдельному каталогу Mini App с `.env`, `compose.preview.yaml` и `compose.live.yaml`:
+В `.env` бота задай `VIDIK_ENABLED=true`, `VIDIK_CHAT_IDS` (отрицательные ID групп через запятую) и `DUCKDNS_NAME` (метка без `.duckdns.org`). Нужен стандартный `data/bot.sqlite3`. Если на том же сервере работает штатное демо `/opt/vidik-preview`, утилита скопирует секрет DuckDNS и повторно подключит тома сертификатов. Для чистой установки положи токен DuckDNS в `secrets/duckdns` с правами `600`. Токен бота берётся из `BOT_TOKEN`. Дополнительные параметры описаны в [инструкции](MINIAPP.md).
 
 ```bash
 cd /opt/reels-bot
-chmod 600 /opt/vidik-preview/.env
-printf '%s\n' /opt/vidik-preview > miniapp.path
-chmod 600 miniapp.path
+./update.sh 2.2.0
 ./update.sh status
-./update.sh 2.1.0
 ```
 
-Это ручной режим. Нужен **уже настроенный live**, подключённый к `data/` этого бота. Демо и `VIDIK_CHAT_IDS` сами по себе не включают совместный деплой. При неверном пути, подмене проекта или несовпадении ревизий обновление прерывается до остановки. Статус показывает локальные ID Web и Caddy. Откат возможен после первого успешного совместного перехода на другую версию.
-
-Скрипт скачивает все три образа по digest, останавливает Web и бота, копирует `data/`, запускает бота, затем Web и Caddy. Проверяет готовность, режим `live` и фактические ID. `./update.sh rollback` возвращает предыдущую тройку без обращения к GHCR. Том сертификатов и настройки остаются на месте. Утилита передаёт образы Compose при запуске и не редактирует `.env`: не запускай отдельно `compose up` со старыми тегами. Для отключения сначала останови live-проект, затем убери `miniapp.path`.
+Скрипт скачивает образы по digest, останавливает Web и бота, копирует `data/`, запускает бота, затем Web и Caddy. Проверяет готовность, режим `live` и фактические ID. `./update.sh rollback` возвращает предыдущие образы без обращения к GHCR. `.env` и база не откатываются. Для отключения интерфейса поставь `VIDIK_ENABLED=false` и повтори команду с текущей версией. Не удаляй тома прежнего демо: они продолжают использоваться.
 
 ## Дополнительная автоматизация: SSH-деплой через Actions (выключен)
 

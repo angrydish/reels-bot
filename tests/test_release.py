@@ -120,6 +120,7 @@ class ReleaseBundleTests(unittest.TestCase):
         (self.root/'CHANGELOG.md').write_text(ENTRY)
         (self.root/'docs').mkdir()
         (self.root/'docs/DEPLOYMENT.md').write_text('Production installation instructions\n')
+        (self.root/'docs/MINIAPP.md').write_text('Mini App installation instructions\n')
         (self.root/'docs/CONTRIBUTING.md').write_text('Release and development instructions\n')
         (self.root/'.env.example').write_text('BOT_TOKEN=PUT_TOKEN_HERE\n')
         (self.root/'deploy').mkdir()
@@ -144,7 +145,7 @@ class ReleaseBundleTests(unittest.TestCase):
             self.assertEqual(set(tar.getnames()), {'reels-bot-v1.0.0/' + name for name in
                 ('VERSION', 'deploy/compose.prod.yaml', 'deploy/deploy.py', 'deploy/update.py', 'update.sh',
                  'release.json', '.env.example',
-                 'DEPLOYMENT.md', 'CONTRIBUTING.md', 'CHANGELOG.md')})
+                 'DEPLOYMENT.md', 'MINIAPP.md', 'CONTRIBUTING.md', 'CHANGELOG.md')})
             for member in tar:
                 if member.name.endswith('/update.sh'):
                     self.assertEqual(member.mode, 0o755)
