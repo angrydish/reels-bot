@@ -4,8 +4,11 @@ services:
     pull_policy: never
     restart: unless-stopped
     env_file: .env
+    # SQLite's WAL and SHM may be created by either process.
+    group_add: ["${VIDIK_DATA_GID:-65533}"]
     environment:
       PYTHONDONTWRITEBYTECODE: "1"
+      VIDIK_ENABLED: ${VIDIK_ENABLED:-false}
     volumes:
       - ./data:/app/data
       - ./secrets:/app/secrets:ro
@@ -25,3 +28,61 @@ services:
       options:
         max-size: "5m"
         max-file: "2"
+  web:
+    profiles: [miniapp]
+    image: ${VIDIK_WEB_IMAGE:-vidik-web:unconfigured}
+    pull_policy: never
+    restart: unless-stopped
+    user: "65534:${VIDIK_DATA_GID:-65533}"
+    environment:
+      VIDIK_MODE: live
+      VIDIK_CHAT_IDS: ${VIDIK_CHAT_IDS:-}
+    secrets: [bot_token]
+    volumes:
+      - ./data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 192m
+    cpus: 0.5
+    pids_limit: 32
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request; raise SystemExit(json.load(urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=3)).get('mode')!='live')"]
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+    logging: &mini_logs
+      driver: json-file
+      options: {max-size: 2m, max-file: "2"}
+  caddy:
+    profiles: [miniapp]
+    image: ${VIDIK_CADDY_IMAGE:-vidik-caddy:unconfigured}
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      web:
+        condition: service_healthy
+    environment:
+      DUCKDNS_NAME: ${DUCKDNS_NAME:-}
+    secrets: [duckdns]
+    ports:
+      - "27341:443/tcp"
+    volumes:
+      - certificates:/data
+      - config:/config
+    mem_limit: 64m
+    cpus: 0.25
+    pids_limit: 32
+    logging: *mini_logs
+secrets:
+  bot_token:
+    file: ./.deployment/bot_token
+  duckdns:
+    file: ./secrets/duckdns
+volumes:
+  certificates:
+    name: ${VIDIK_CERT_VOLUME:-reels-bot_certificates}
+    external: ${VIDIK_EXTERNAL_VOLUMES:-false}
+  config:
+    name: ${VIDIK_CONFIG_VOLUME:-reels-bot_config}
+    external: ${VIDIK_EXTERNAL_VOLUMES:-false}

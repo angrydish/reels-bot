@@ -216,6 +216,7 @@ def bundle(version, sha, image, pr, *, root=ROOT, destination=None):
     files = {'deploy/compose.prod.yaml': 'deploy/compose.prod.yaml', 'deploy/deploy.py': 'deploy/deploy.py',
              'deploy/update.py': 'deploy/update.py', 'update.sh': 'update.sh',
              '.env.example': '.env.example', 'DEPLOYMENT.md': 'docs/DEPLOYMENT.md',
+             'MINIAPP.md': 'docs/MINIAPP.md',
              'CONTRIBUTING.md': 'docs/CONTRIBUTING.md', 'CHANGELOG.md': 'CHANGELOG.md',
              'VERSION': 'VERSION', 'release.json': None}
     with archive.open('wb') as raw, gzip.GzipFile(filename='', fileobj=raw, mode='wb', mtime=0) as compressed:

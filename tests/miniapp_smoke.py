@@ -7,40 +7,53 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from deploy.deploy import DeploymentError
+from deploy.deploy import DeploymentError, IMAGE_SOURCE
 from deploy.update import MiniApp, Updater
 
 
 def main(image):
     prefix = 'vidik-test-' + uuid.uuid4().hex[:12]
-    MiniApp.project = prefix + '-web'
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        app = root / 'app'
-        for name in ('app', 'data', 'secrets', 'tmp'):
+        for name in ('data', 'secrets', 'tmp'):
             (root / name).mkdir()
-        for path in (root, app):
-            (path / '.env').touch(mode=0o600)
-        (root / 'miniapp.path').write_text(str(app))
+        (root / '.env').touch(mode=0o600)
+        settings = 'BOT_TOKEN=smoke-only\nVIDIK_CHAT_IDS=-101\nDUCKDNS_NAME=test\nVIDIK_ENABLED='
+        (root / '.env').write_text(settings+'true\n')
+        (root / 'secrets/duckdns').write_text('smoke-only')
+        (root / 'secrets/duckdns').chmod(0o600)
         (root / 'data' / 'sentinel').write_text('preserved')
         # Distinct local IDs sharing all filesystem layers.
         tags = [prefix + ':' + name for name in ('bot','web','caddy','bad')]
         common = {'network_mode': 'none', 'command': ['sleep','300'], 'stop_grace_period': '1s',
                   'healthcheck': {'test': ['CMD','true'], 'interval': '1s', 'retries': 2}}
-        bot = dict(common, image='${BOT_IMAGE}')
-        (root / 'compose.prod.yaml').write_text(json.dumps({'services':{'bot':bot}}))
+        bot = dict(common, image='${BOT_IMAGE}', env_file='.env', environment={'VIDIK_ENABLED':'${VIDIK_ENABLED}'})
         server = ("from http.server import BaseHTTPRequestHandler,HTTPServer\n"
+                  "assert open('/run/secrets/bot_token').read()=='smoke-only'\n"
+                  "open('/data/write-test','w').close()\n"
                   "class Handler(BaseHTTPRequestHandler):\n"
                   " def do_GET(self):\n"
                   "  self.send_response(200);self.end_headers();self.wfile.write(b'{\"mode\":\"live\"}')\n"
                   "HTTPServer(('127.0.0.1',8000),Handler).serve_forever()")
         web = dict(common, image='${VIDIK_WEB_IMAGE:-' + image + '}', command=['python','-c',server],
-                   volumes=[f'{root}/data:/data'], environment={'VIDIK_MODE':'live'})
-        caddy = dict(common, image='${VIDIK_CADDY_IMAGE:-' + image + '}')
-        (app / 'compose.preview.yaml').write_text(json.dumps({'services':{'web':web,'caddy':caddy}}))
-        (app / 'compose.live.yaml').write_text('services: {}\n')
+                   volumes=[f'{root}/data:/data'], environment={'VIDIK_MODE':'live'},
+                   user='65534:${VIDIK_DATA_GID:-65533}', secrets=['bot_token'], profiles=['miniapp'], read_only=True)
+        caddy = dict(common, image='${VIDIK_CADDY_IMAGE:-' + image + '}', profiles=['miniapp'])
+        (root / 'compose.prod.yaml').write_text(json.dumps({'services':{'bot':bot,'web':web,'caddy':caddy},
+                'secrets':{'bot_token':{'file':'./.deployment/bot_token'}}}))
 
         class Sandbox(Updater):
+            bad = True
+
+            def pull(self, version, expected=None):
+                part = version.partition('-')[2]
+                tag = {'':tags[0], 'web':tags[3 if self.bad else 1], 'caddy':tags[2]}[part]
+                ref = image_id(tag)
+                return ref, {'Id':ref, 'Os':'linux', 'Architecture':'amd64', 'Config':{'Labels':{
+                    'io.vidik.component':part, 'io.vidik.version':'2.2.0',
+                    'org.opencontainers.image.source':IMAGE_SOURCE,
+                    'org.opencontainers.image.version':'2.2.0', 'org.opencontainers.image.revision':'a'*40}}}
+
             def compose(self, selected, *args):
                 self.env['BOT_IMAGE'] = selected
                 return self.docker('compose','--project-directory',str(root),'-p',prefix,
@@ -57,14 +70,9 @@ def main(image):
         def image_id(ref):
             return updater.docker('image','inspect','--format','{{.Id}}',ref)
 
-        def prepare(bad=False):
-            updater.miniapp = updater.enrolled()
-            updater.miniapp.target = {'web':image_id(tags[3 if bad else 1]), 'caddy':image_id(tags[2])}
-            return image_id(tags[0])
+        def prepare():
+            return updater.prepare_version('2.2.0')
 
-        def app_compose(*args):
-            return updater.docker('compose','--project-directory',str(app),'-p',MiniApp.project,
-                                  '-f',str(app / 'compose.preview.yaml'), *args)
         try:
             for tag in tags:
                 # The bad image reports healthy but never starts the web listener.
@@ -74,24 +82,35 @@ def main(image):
                 subprocess.run(['docker','build','--quiet','--network=none','-t',tag,'-'],
                                input=recipe,text=True,check=True)
             updater.compose(image,'up','-d','--pull','never','--wait')
-            app_compose('up','-d','--pull','never','--wait')
             old = updater.enrolled().current
+            assert not old
             try:
-                updater.rollout(lambda: prepare(True), pulling=False)
+                updater.rollout(prepare, pulling=False)
             except DeploymentError as exc:
                 assert 'previous image restored' in str(exc), exc
             else:
                 raise AssertionError('The invalid web deployment should fail')
             assert updater.enrolled().current == old and updater.active()[1] == image_id(image)
+            updater.bad = False
             updater.rollout(prepare, pulling=False)
             assert updater.enrolled().current == {'web':image_id(tags[1]),'caddy':image_id(tags[2])}
+            (root / '.env').write_text(settings.replace('-101','-102')+'true\n')
+            updater.rollout(prepare, pulling=False)
+            assert updater.compose(image, 'exec','-T','bot','printenv','VIDIK_CHAT_IDS') == '-102'
+            assert prepare() is None
             updater.rollout(updater.prepare_rollback, pulling=False)
             assert updater.enrolled().current == old and updater.active()[1] == image_id(image)
+            updater.rollout(updater.prepare_rollback, pulling=False)
+            (root / '.env').write_text(settings+'false\n')
+            updater.rollout(prepare, pulling=False)
+            assert not updater.enrolled().current
+            (root / '.env').write_text(settings+'true\n')
+            updater.rollout(prepare, pulling=False)
+            assert updater.enrolled().current['web'] == image_id(tags[1])
             assert (root / 'data' / 'sentinel').read_text() == 'preserved'
             print('Combined deployment, failure recovery and offline rollback: OK')
         finally:
-            app_compose('down')
-            updater.compose(image,'down')
+            updater.compose(image,'--profile','miniapp','down')
             subprocess.run(['docker','image','rm',*tags],capture_output=True)
 
 

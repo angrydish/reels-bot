@@ -35,6 +35,6 @@ PY
     DOCKER_CONFIG="$REGISTRY_CONFIG" docker push "$tag"
   fi
 done
-DUCKDNS_NAME=sample VIDIK_WEB_IMAGE="$image-web" VIDIK_CADDY_IMAGE="$image-caddy" \
-  VIDIK_CHAT_IDS=-100 VIDIK_DATA="$PWD/data" docker compose --profile miniapp \
-  -f compose.preview.yaml -f compose.live.yaml config --quiet
+BOT_IMAGE="$image" DUCKDNS_NAME=sample VIDIK_WEB_IMAGE="$image-web" VIDIK_CADDY_IMAGE="$image-caddy" \
+  VIDIK_CHAT_IDS=-100 VIDIK_ENABLED=true docker compose --project-directory . --env-file .env.example \
+  --profile miniapp -f deploy/compose.prod.yaml config --no-env-resolution --quiet

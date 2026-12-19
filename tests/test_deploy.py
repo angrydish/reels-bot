@@ -136,15 +136,15 @@ class DeployTests(unittest.TestCase):
     def test_incomplete_registration_or_revision_mismatch_never_stops_bot(self):
         runner = FakeDocker()
         updater = self.updater(runner, version='2.1.0')
-        (self.root / 'miniapp.path').write_text(str(self.root / 'missing'))
-        with self.assertRaisesRegex(DeploymentError, 'Mini App directory'):
+        (self.root / '.env').write_text('VIDIK_ENABLED=true\n')
+        with self.assertRaisesRegex(DeploymentError, 'Compose file'):
             updater.rollout(lambda: updater.prepare_version('2.1.0'))
-        app = MiniApp.__new__(MiniApp)
-        app.updater, app.target = updater, {}
+        with patch.object(MiniApp, 'running', return_value={'web':OLD,'caddy':OLD}):
+            app = MiniApp(updater, True, {}, {})
         meta = {'Os':'linux', 'Architecture':'amd64', 'Id':OLD, 'Config':{'Labels':{
             'io.vidik.component':'web', 'io.vidik.version':'2.1.0',
             'org.opencontainers.image.revision':'a'*40}}}
-        with patch.object(updater, 'enrolled', return_value=app), \
+        with patch.object(app, 'configure'), patch.object(updater, 'enrolled', return_value=app), \
              patch.object(updater, 'pull', side_effect=[(IMAGE, {'Os':'linux', 'Architecture':'amd64',
                  'Id':'sha256:'+'a'*64, 'Config':{'Labels':{
                      'org.opencontainers.image.source':'https://github.com/angrydish/reels-bot',
@@ -153,6 +153,42 @@ class DeployTests(unittest.TestCase):
             with self.assertRaisesRegex(DeploymentError, 'web image metadata'):
                 updater.rollout(lambda: updater.prepare_version('2.1.0'))
         self.assertFalse(any('stop' in c[0] for c in runner.calls))
+
+    def test_preview_migration_reuses_certificates_and_can_restore_demo(self):
+        root = self.root / 'bot'
+        root.mkdir()
+        (root / 'secrets').mkdir()
+        old = self.root / 'vidik-preview'
+        (old / 'secrets').mkdir(parents=True)
+        secret = old / 'secrets' / 'duckdns'
+        secret.write_text('fixture')
+        secret.chmod(0o600)
+        updater = Updater(root)
+        updater.env['BOT_IMAGE'] = IMAGE
+        ids = {'web':'b'*64,'caddy':'c'*64}
+        def docker(*args, **kwargs):
+            if args[0] == 'ps':
+                return ids[args[-1].split('=')[-1]]
+            if args[0] == 'inspect':
+                if 'Mounts' in args[2]:
+                    return json.dumps([{'Destination':'/data','Name':'vidik-preview_certificates'},
+                                       {'Destination':'/config','Name':'vidik-preview_config'}])
+                return str(old)
+            return ''
+        with patch.object(updater, 'docker', side_effect=docker) as cli:
+            app = MiniApp(updater, True, {'BOT_TOKEN':'example','VIDIK_CHAT_IDS':'-123',
+                                         'DUCKDNS_NAME':'sample'}, {})
+            app.group = os.getegid()
+            app.discover_preview()
+            app.configure()
+            self.assertEqual(updater.env['VIDIK_CERT_VOLUME'],'vidik-preview_certificates')
+            self.assertEqual((root / 'secrets/duckdns').read_text(), 'fixture')
+            self.assertEqual((root / '.deployment/bot_token').read_text(), 'example')
+            app.stop_web()
+            app.start(app.current)
+            cli.assert_any_call('stop', ids['caddy'], ids['web'])
+            cli.assert_any_call('start', ids['web'], ids['caddy'])
+            self.assertTrue(secret.exists())
 
     def test_payload_rejects_mutable_foreign_or_injected_images_without_echoing_token(self):
         good = {'image': IMAGE, 'actor': 'angrydish', 'registry_token': TOKEN}

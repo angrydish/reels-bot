@@ -258,9 +258,11 @@ class Deployer:
         return removed
 
     def deploy(self, image, actor, token):
-        if (self.root / 'miniapp.path').exists():
-            raise DeploymentError('Combined installations require the manual update.sh command')
         def prepare():
+            if ((self.root / 'miniapp.path').exists()
+                    or re.search(r'(?im)^\s*VIDIK_ENABLED\s*=\s*["\']?true', (self.root / '.env').read_text())
+                    or (self.root / '.deployment' / 'bot_token').exists()):
+                raise DeploymentError('Combined installations require the manual update.sh command')
             log('Authenticating with a temporary registry credential')
             self.docker('login', 'ghcr.io', '--username', actor, '--password-stdin', input=token + '\n')
             log('Pulling the tested image before stopping the bot')
@@ -286,7 +288,8 @@ class Deployer:
             image_id = self.docker('image', 'inspect', '--format', '{{.Id}}', image)
             if not IMAGE_ID_RE.fullmatch(image_id):
                 raise DeploymentError('Unexpected new image ID')
-            retained = self.retained_previous(image, image_id, previous)
+            retained = (previous if self.miniapp and self.miniapp.current != self.miniapp.target
+                        else self.retained_previous(image, image_id, previous))
             previous_health = self.has_healthcheck(previous) if previous else False
             try:
                 if self.miniapp:
