@@ -64,10 +64,18 @@ small { font-size: 12px; color: #fffd; gap: 6px; }
 footer { bottom: 0; left: 50px; right: 5px; gap: 6px; font-variant-numeric: tabular-nums; }
 footer button { width: 44px; height: 44px; }
 footer svg { width: 20px; }
+.volume, .volume-controls { display:flex; align-items:center; }
+.volume-controls { width:clamp(92px,29vw,140px); gap:3px; margin-left:6px; font-size:12px; font-weight:650; }
+.volume output { text-align:center; width:38px; color:var(--accent); }
+.volume button { width:36px; }
 input[type=range] { appearance: none; flex: 1; min-width: 0; margin: 0; height: 40px; cursor: pointer; background: linear-gradient(to right, var(--accent) var(--progress), #ffffff66 var(--progress)) center / 100% 3px no-repeat; }
 input[type=range]::-webkit-slider-thumb { appearance: none; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
 input[type=range]:active::-webkit-slider-thumb { transform: scale(2); }
 input[type=range]::-moz-range-thumb { width: 8px; height: 8px; border: 0; background: var(--accent); }
+.volume input[type=range] { touch-action:none; }
+.volume input[type=range]::-webkit-slider-thumb { width:14px; height:14px; }
+.volume input[type=range]::-moz-range-thumb { width:14px; height:14px; }
+.volume input[type=range]:active::-webkit-slider-thumb { transform:scale(1.2); }
 .focusToggle { position: absolute; z-index: 2; left: 4px; bottom: 0; width: 44px; height: 44px; }
 .clean :is(aside, section, footer, nav, header, .scope, .dots), .clean article::after { display: none; }
 .clean .focusToggle { left: 12px; bottom: var(--bottom); opacity: .7; background: #10111466; border-radius: 50%; }
