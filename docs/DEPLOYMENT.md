@@ -23,12 +23,12 @@ git pull --ff-only origin main
 
 Один раз под владельцем `/opt/reels-bot` войди в GHCR: `docker login ghcr.io -u angrydish`. Введи [отдельный classic PAT только с read:packages](https://github.com/settings/tokens/new?scopes=read:packages&description=reels-bot-vps) как пароль. При истечении токена повтори вход. Команды используют Docker CLI, Buildx, Compose и Python 3.
 
-Установи три файла из проверенного checkout (пример для `v1.2.1` после публикации, можно также взять их из `reels-bot-v1.2.1-deploy.tar.gz` внутри GitHub Release):
+Установи три файла из проверенного checkout (пример для `v2.1.0` после публикации, можно также взять их из `reels-bot-v2.1.0-deploy.tar.gz` внутри GitHub Release):
 
 ```bash
 cd /opt/reels-bot-src
-git fetch origin tag v1.2.1
-git switch --detach v1.2.1
+git fetch origin tag v2.1.0
+git switch --detach v2.1.0
 install -d -m 700 /opt/reels-bot/deploy
 install -m 600 deploy/deploy.py deploy/update.py /opt/reels-bot/deploy/
 install -m 700 update.sh /opt/reels-bot/
@@ -41,6 +41,23 @@ cd /opt/reels-bot
 - Установка: выполни команду с digest из GitHub Release. Короткая форма `./update.sh 1.2.1` сама разрешает тег в digest через GHCR, но не сверяет его с GitHub Release. Обе формы скачивают по digest до остановки бота, проверяют версию, архитектуру, источник и healthcheck. Требуется 2 ГиБ свободного места перед pull.
 - `./update.sh status` показывает фактический образ, версию, здоровье, перезапуски и доступный откат. Если `1.2.0` ставилась вручную и старый `.deployment/current.json` не соответствует контейнеру, до первого успешного обновления будет `no matching local record`.
 - `./update.sh rollback` использует локальный ID предыдущего образа без GHCR. При обновлении и откате создаётся резервная копия `data/` после остановки бота. База не восстанавливается поверх новых данных. После успешного запуска проверь `/status` в Telegram. Старые ручные теги и образы других проектов автоматическая очистка не удаляет.
+
+### Обновление вместе с Mini App
+
+Без `miniapp.path` утилита работает только с ботом. Для уже работающего **live**-проекта `vidik-preview` установи три файла утилиты версии 2.1.0 или новее, как показано выше. Один раз укажи абсолютный путь к отдельному каталогу Mini App с `.env`, `compose.preview.yaml` и `compose.live.yaml`:
+
+```bash
+cd /opt/reels-bot
+chmod 600 /opt/vidik-preview/.env
+printf '%s\n' /opt/vidik-preview > miniapp.path
+chmod 600 miniapp.path
+./update.sh status
+./update.sh 2.1.0
+```
+
+Это ручной режим. Нужен **уже настроенный live**, подключённый к `data/` этого бота. Демо и `VIDIK_CHAT_IDS` сами по себе не включают совместный деплой. При неверном пути, подмене проекта или несовпадении ревизий обновление прерывается до остановки. Статус показывает локальные ID Web и Caddy. Откат возможен после первого успешного совместного перехода на другую версию.
+
+Скрипт скачивает все три образа по digest, останавливает Web и бота, копирует `data/`, запускает бота, затем Web и Caddy. Проверяет готовность, режим `live` и фактические ID. `./update.sh rollback` возвращает предыдущую тройку без обращения к GHCR. Том сертификатов и настройки остаются на месте. Утилита передаёт образы Compose при запуске и не редактирует `.env`: не запускай отдельно `compose up` со старыми тегами. Для отключения сначала останови live-проект, затем убери `miniapp.path`.
 
 ## Дополнительная автоматизация: SSH-деплой через Actions (выключен)
 

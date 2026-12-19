@@ -29,4 +29,6 @@ runs:
       shell: bash
       env:
         TEST_IMAGE: ${{ inputs.image }}
-      run: python3 tests/deploy_smoke.py "$TEST_IMAGE"
+      run: |
+        python3 tests/deploy_smoke.py "$TEST_IMAGE"
+        python3 tests/miniapp_smoke.py "$TEST_IMAGE"

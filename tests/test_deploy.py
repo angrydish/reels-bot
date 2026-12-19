@@ -12,7 +12,7 @@ from unittest.mock import patch
 from deploy.deploy import Deployer, DeploymentError, deployment_lock, read_payload
 from deploy.dispatch import configuration, dispatch
 from deploy.package_privacy import check_private
-from deploy.update import Updater
+from deploy.update import MiniApp, Updater
 
 IMAGE = 'ghcr.io/angrydish/reels-bot@sha256:' + 'a' * 64
 OLD = 'sha256:' + 'b' * 64
@@ -131,6 +131,27 @@ class DeployTests(unittest.TestCase):
         updater.record(IMAGE, 'sha256:' + 'c' * 64, 'old-backup')
         with self.assertRaisesRegex(DeploymentError, 'No verified'):
             updater.rollout(updater.prepare_rollback, pulling=False)
+        self.assertFalse(any('stop' in c[0] for c in runner.calls))
+
+    def test_incomplete_registration_or_revision_mismatch_never_stops_bot(self):
+        runner = FakeDocker()
+        updater = self.updater(runner, version='2.1.0')
+        (self.root / 'miniapp.path').write_text(str(self.root / 'missing'))
+        with self.assertRaisesRegex(DeploymentError, 'Mini App directory'):
+            updater.rollout(lambda: updater.prepare_version('2.1.0'))
+        app = MiniApp.__new__(MiniApp)
+        app.updater, app.target = updater, {}
+        meta = {'Os':'linux', 'Architecture':'amd64', 'Id':OLD, 'Config':{'Labels':{
+            'io.vidik.component':'web', 'io.vidik.version':'2.1.0',
+            'org.opencontainers.image.revision':'a'*40}}}
+        with patch.object(updater, 'enrolled', return_value=app), \
+             patch.object(updater, 'pull', side_effect=[(IMAGE, {'Os':'linux', 'Architecture':'amd64',
+                 'Id':'sha256:'+'a'*64, 'Config':{'Labels':{
+                     'org.opencontainers.image.source':'https://github.com/angrydish/reels-bot',
+                     'org.opencontainers.image.version':'2.1.0',
+                     'org.opencontainers.image.revision':'b'*40}}}), (IMAGE,meta)]):
+            with self.assertRaisesRegex(DeploymentError, 'web image metadata'):
+                updater.rollout(lambda: updater.prepare_version('2.1.0'))
         self.assertFalse(any('stop' in c[0] for c in runner.calls))
 
     def test_payload_rejects_mutable_foreign_or_injected_images_without_echoing_token(self):

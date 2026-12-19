@@ -71,6 +71,7 @@ class Deployer:
         self.clock = clock
         self.sleep = sleep
         self.env = os.environ.copy()
+        self.miniapp = None
 
     @contextmanager
     def registry_config(self):
@@ -174,8 +175,11 @@ class Deployer:
         state = self.root / '.deployment'
         state.mkdir(mode=0o700, exist_ok=True)
         temporary = state / 'current.tmp'
-        temporary.write_text(json.dumps({'image': image, 'previous_image': previous,
-                                         'backup': str(backup), 'time': datetime.now(timezone.utc).isoformat()}))
+        record = {'image': image, 'previous_image': previous,
+                  'backup': str(backup), 'time': datetime.now(timezone.utc).isoformat()}
+        if self.miniapp:
+            record['miniapp'] = self.miniapp.record()
+        temporary.write_text(json.dumps(record))
         temporary.replace(state / 'current.json')
 
     def retained_previous(self, image, image_id, previous):
@@ -205,6 +209,8 @@ class Deployer:
         if self.root != ROOT:
             return 0
         keep = set()
+        if self.miniapp:
+            keep.update(self.miniapp.current.values())
         for reference in (image, previous):
             if reference:
                 identifier = self.docker('image', 'inspect', '--format', '{{.Id}}', reference)
@@ -252,6 +258,8 @@ class Deployer:
         return removed
 
     def deploy(self, image, actor, token):
+        if (self.root / 'miniapp.path').exists():
+            raise DeploymentError('Combined installations require the manual update.sh command')
         def prepare():
             log('Authenticating with a temporary registry credential')
             self.docker('login', 'ghcr.io', '--username', actor, '--password-stdin', input=token + '\n')
@@ -281,18 +289,29 @@ class Deployer:
             retained = self.retained_previous(image, image_id, previous)
             previous_health = self.has_healthcheck(previous) if previous else False
             try:
+                if self.miniapp:
+                    self.miniapp.stop_web()
                 self.compose(image, 'stop', 'bot')
                 backup = self.backup(previous)
                 log('Starting the new bot; waiting for successful Telegram polling')
                 self.compose(image, 'up', '-d', '--no-build', '--pull', 'never', '--force-recreate', 'bot')
                 self.wait_ready(image)
+                if self.miniapp:
+                    self.miniapp.start(self.miniapp.target)
                 self.record(image, retained, backup)
             except (Exception, KeyboardInterrupt):
                 log('Deployment failed; restoring the previous image without reverting user data')
                 try:
+                    if self.miniapp:
+                        try:
+                            self.miniapp.stop_web()
+                        except DeploymentError:
+                            log('Could not stop web during recovery; continuing bot recovery')
                     if previous:
                         self.compose(previous, 'up', '-d', '--no-build', '--pull', 'never', '--force-recreate', 'bot')
                         self.wait_ready(previous, require_health=previous_health)
+                        if self.miniapp:
+                            self.miniapp.start(self.miniapp.current)
                         log('Previous image restored')
                     else:
                         self.compose(image, 'stop', 'bot')
