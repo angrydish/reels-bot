@@ -61,7 +61,7 @@ services:
       interval: 10s
       timeout: 5s
       start_period: 10s
-    logging: &mini_logs
+    logging:
       driver: json-file
       options: {max-size: 2m, max-file: "2"}
   caddy:
@@ -83,7 +83,9 @@ services:
     mem_limit: 64m
     cpus: 0.25
     pids_limit: 32
-    logging: *mini_logs
+    logging:
+      driver: json-file
+      options: {max-size: 5m, max-file: "5"}
 secrets:
   bot_token:
     file: ./.deployment/bot_token
