@@ -22,6 +22,7 @@ for part in "${parts[@]}"; do
   else
     docker run --rm --network none -e DUCKDNS_NAME=sample -e DUCKDNS_API_TOKEN=placeholder \
       "$tag" caddy validate --config /etc/caddy/Caddyfile
+    python3 tests/caddy_logs.py "$tag"
   fi
 done
 fixture=$(mktemp -d)

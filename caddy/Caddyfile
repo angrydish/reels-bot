@@ -2,6 +2,19 @@
 	admin off
 	auto_https disable_redirects
 	persist_config off
+	# Apply the same redaction to access logs and reverse_proxy warnings.
+	log default {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request>headers delete
+				request>uri regexp `\?.*$` ""
+				resp_headers delete
+				user_id delete
+			}
+		}
+	}
 	servers {
 		protocols h1 h2
 	}
@@ -15,5 +28,8 @@ vidik.{$DUCKDNS_NAME}.duckdns.org {
 		}
 	}
 	header Referrer-Policy no-referrer
+	log
+	log_append user_agent {http.request.header.User-Agent}
+	log_append range {http.request.header.Range}
 	reverse_proxy web:8000
 }
