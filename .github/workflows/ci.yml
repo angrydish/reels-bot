@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, edited, ready_for_review]
+    types: [opened, synchronize, reopened, edited]
   workflow_dispatch:
 
 permissions:
@@ -14,7 +14,8 @@ defaults:
     shell: bash
 
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  # Editing a title or description must not cancel checks on the same code.
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event.action == 'edited' && !github.event.changes.base && 'metadata' || 'code' }}
   cancel-in-progress: true
 
 jobs:
@@ -26,6 +27,7 @@ jobs:
       bot: ${{ steps.scope.outputs.bot }}
       web: ${{ steps.scope.outputs.web }}
       caddy: ${{ steps.scope.outputs.caddy }}
+      rollback: ${{ steps.scope.outputs.rollback }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,8 +48,11 @@ jobs:
           "$RUNNER_TEMP/gitleaks" dir --redact=100 .
       - name: Check version, changelog and Conventional Commit title
         run: python3 tools/release.py policy
+      - name: Check CI selection rules
+        run: python3 -m unittest discover -s tests -p test_ci_scope.py
       - name: Select checks for the merged tree
         id: scope
+        if: github.event.action != 'edited' || github.event.changes.base
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -55,7 +60,7 @@ jobs:
             git diff --check "$BASE" HEAD
             git diff --name-only --no-renames -z "$BASE" HEAD | python3 tools/ci_scope.py >> "$GITHUB_OUTPUT"
           else
-            printf 'bot=true\nweb=true\ncaddy=true\n' >> "$GITHUB_OUTPUT"
+            printf 'bot=true\nweb=true\ncaddy=true\nrollback=true\n' >> "$GITHUB_OUTPUT"
           fi
       - name: Lint workflow (verified actionlint binary)
         run: |
@@ -67,7 +72,7 @@ jobs:
           "$RUNNER_TEMP/actionlint" -color
 
   bot:
-    name: Bot and Docker rollback
+    name: Bot tests
     needs: policy
     if: needs.policy.outputs.bot == 'true'
     runs-on: ubuntu-24.04
@@ -88,6 +93,7 @@ jobs:
       - uses: ./.github/actions/test-image
         with:
           image: reels-bot:ci
+          rollback: ${{ needs.policy.outputs.rollback }}
 
   web:
     name: Web API and Chromium
@@ -130,8 +136,9 @@ jobs:
           part: caddy
 
   test:
-    name: Tests (1 CPU, 384 MiB)
-    if: always()
+    # Never report a skipped metadata run under the required code check's name.
+    name: ${{ github.event.action == 'edited' && !github.event.changes.base && 'PR metadata only' || 'Tests (1 CPU, 384 MiB)' }}
+    if: always() && (github.event.action != 'edited' || github.event.changes.base)
     needs: [policy, bot, web, caddy]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
@@ -141,6 +148,8 @@ jobs:
           JOBS: ${{ toJSON(needs) }}
         run: |
           jq -e '.policy.result == "success" and
+            (.policy.outputs.rollback == "false" or
+              (.policy.outputs.rollback == "true" and .policy.outputs.bot == "true")) and
             ([.policy.outputs as $plan | to_entries[] | select(.key != "policy") |
               ($plan[.key] == "true" and .value.result == "success") or
               ($plan[.key] == "false" and .value.result == "skipped")] | all)' <<< "$JOBS"

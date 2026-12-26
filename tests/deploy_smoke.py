@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -33,7 +34,9 @@ def main(image):
                 'while True:\n marker.mark()\n time.sleep(1)\n')
         compose = {'services': {'bot': {
             'image': '${BOT_IMAGE:?required}', 'pull_policy': 'never', 'restart': 'unless-stopped',
-            'network_mode': 'none',
+            'network_mode': 'none', 'init': True, 'stop_grace_period': '1s',
+            # Keep the image's real health command, shorten only its test schedule.
+            'healthcheck': {'interval': '500ms', 'start_period': '1s', 'start_interval': '500ms'},
             'command': ['python', '-c', loop], 'environment': {'SMOKE_FAIL': '${SMOKE_FAIL:-0}'},
             'volumes': [f'{root / "tmp"}:/tmp'], 'read_only': True,
             'cap_drop': ['ALL'], 'security_opt': ['no-new-privileges:true'],
@@ -58,9 +61,9 @@ def main(image):
                     '--file', str(root / 'compose.prod.yaml'), *args, timeout=60)
 
             def wait_ready(self, selected, *, require_health=True, **kwargs):
-                return super().wait_ready(selected, require_health=require_health, timeout=60, stable=4)
+                return super().wait_ready(selected, require_health=require_health, timeout=60, stable=1)
 
-        deployer = Sandbox(root)
+        deployer = Sandbox(root, sleep=lambda _: time.sleep(0.25))
         deployer.started_images = []
         try:
             deployer.deploy(image, 'smoke-test', 'not-a-real-token')
