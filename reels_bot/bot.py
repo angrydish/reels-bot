@@ -24,7 +24,7 @@ from reels_bot.healthcheck import HealthMarker
 from reels_bot.mtupload import MTUpload
 from reels_bot.publications import Publications, attachment, rich_files
 from reels_bot.vk_bridge import VKBridge, VKConfig, VKJob
-from web.backend.disk import seed_video
+from web.backend.disk import Disk, seed_video
 
 LOG = logging.getLogger('reels_bot')
 UNCONFIRMED = ('Telegram не подтвердил отправку видео. Проверь чат перед повтором. '
@@ -307,6 +307,7 @@ class ReelsBot:
                 self.store.forget_cached_media(chat, url)
                 cached = None
             sent = None
+            video_digest = None
             music = self.store.cached_music(chat, url) if cached and cached[1] == 'photo' else False
             if music or not cached and self.store.cached_media(chat, url + '#music-video'):
                 if await self.auto_music(bot, message, url, author):
@@ -351,7 +352,7 @@ class ReelsBot:
                             upload = InputFile(stream, filename=media.name, read_file_handle=False)
                             sent = await self.send_media(bot, message, upload, kind, author, music=music)
                     if kind == 'video':
-                        await self.cache_upload(chat, attachment(sent, kind), media)
+                        video_digest = await self.cache_upload(chat, attachment(sent, kind), media, digest=True)
                 if kind == 'photo':
                     photos = getattr(sent, 'photo', ())
                     file_id = photos[-1].file_id if photos else None
@@ -364,7 +365,8 @@ class ReelsBot:
             if music:
                 self.store.register_music(chat, sent.message_id, url, author)
             self.store.mark_sent(chat, message.message_id, url, kind)
-            self.publications.save(message, sent.message_id, url, author, [attachment(sent, kind)])
+            self.publications.save(message, sent.message_id, url, author, [attachment(sent, kind)],
+                                   video_digest=video_digest)
             has_photo |= kind == 'photo'
         # Recheck setting: an admin can disable deletion while a job is running.
         # A photo/cover is not a replacement for a post with music or a carousel.
@@ -391,10 +393,13 @@ class ReelsBot:
         self.store.mark_sent(*key, 'video')
         return sent
 
-    async def cache_upload(self, chat, item, path):
-        if (item['kind'] == 'video' and chat in self.publications.chats
-                and os.getenv('VIDIK_ENABLED') == 'true' and os.getenv('VIDIK_CACHE_DIR')):
-            await asyncio.to_thread(seed_video, item.get('file_id'), item.get('file_size'), path)
+    async def cache_upload(self, chat, item, path, *, digest=False):
+        if item['kind'] != 'video' or chat not in self.publications.chats:
+            return
+        cache = os.getenv('VIDIK_ENABLED') == 'true' and bool(os.getenv('VIDIK_CACHE_DIR'))
+        if cache or digest:
+            return await asyncio.to_thread(seed_video, item.get('file_id'), item.get('file_size'), path,
+                                           cache=cache, digest=digest)
 
     async def send_rich(self, bot, message, url, author, data, *, cached=False):
         # PTB 22.8 supports new Bot API endpoints via do_api_request. Nested
@@ -591,7 +596,7 @@ class ReelsBot:
         action = self.store.music_action(chat, source)
         if not action or action[2] is not None:
             return
-        sent = await self.music_video(bot, message, job.url, job.author)
+        sent, _ = await self.music_video(bot, message, job.url, job.author)
         self.store.finish_music(chat, source, sent.message_id)
         # Keep photo votes intact, and prevent a concurrent vote from restoring the button.
         async with self.reaction_lock:
@@ -603,19 +608,21 @@ class ReelsBot:
 
     async def auto_music(self, bot, message, url, author, photo=None):
         try:
-            sent = await self.music_video(bot, message, url, author, photo)
+            sent, video_digest = await self.music_video(bot, message, url, author, photo, index=True)
         except DownloadError:
             return False
         self.store.register(message.chat_id, sent.message_id)
         self.store.mark_sent(message.chat_id, message.message_id, url, 'music')
-        self.publications.save(message, sent.message_id, url, author, [attachment(sent, 'video')])
+        self.publications.save(message, sent.message_id, url, author, [attachment(sent, 'video')],
+                               video_digest=video_digest)
         return True
 
-    async def music_video(self, bot, message, url, author, photo=None):
+    async def music_video(self, bot, message, url, author, photo=None, *, index=False):
         chat = message.chat_id
         cache_key = url + '#music-video'
         cached = self.store.cached_media(chat, cache_key)
         sent = None
+        video_digest = None
         if cached:
             try:
                 sent = await self.send_media(bot, message, cached[0], 'video', author, music_video=True)
@@ -632,10 +639,10 @@ class ReelsBot:
                 with video.open('rb') as stream:
                     upload = InputFile(stream, filename='photo-music.mp4', read_file_handle=False)
                     sent = await self.send_media(bot, message, upload, 'video', author, music_video=True)
-                await self.cache_upload(chat, attachment(sent, 'video'), video)
+                video_digest = await self.cache_upload(chat, attachment(sent, 'video'), video, digest=index)
             if getattr(sent, 'video', None):
                 self.store.cache_media(chat, cache_key, sent.video.file_id, 'video')
-        return sent
+        return sent, video_digest
 
     async def worker(self, app):
         while True:
@@ -707,7 +714,25 @@ class ReelsBot:
             with db:
                 db.execute('DELETE FROM keyboard_updates WHERE chat=? AND message=? AND revision=?', row)
 
+    async def index_cached_videos(self):
+        disk = Disk.configured()
+        if disk.limit <= 0:
+            return
+        for rows in self.publications.unhashed_videos():
+            # Repeated cached sends share the same exact file ID.
+            files = {(chat, exact): (fid, size) for _, chat, exact, fid, size in rows}
+            for (chat, exact), (fid, size) in files.items():
+                digest = await asyncio.to_thread(disk.video_digest, fid, size)
+                if digest:
+                    with self.store.db:
+                        self.publications.remember_video(chat, exact, digest)
+
     async def keyboard_worker(self, bot):
+        if os.getenv('VIDIK_ENABLED') == 'true':
+            try:
+                await self.index_cached_videos()
+            except (OSError, ValueError, sqlite3.Error):
+                LOG.warning('Could not index cached videos')
         while True:
             await asyncio.sleep(1)
             try:

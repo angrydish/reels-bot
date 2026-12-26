@@ -22,7 +22,7 @@ class Disk:
     def path(self, file_id):
         return self.root / hashlib.sha256(file_id.encode()).hexdigest()
 
-    def open(self, file_id, size):
+    def open(self, file_id, size, *, touch=True):
         if not self.limit:
             return None
         try:
@@ -32,10 +32,24 @@ class Disk:
                 if size and os.fstat(stream.fileno()).st_size != size:
                     stream.close()
                     return None
-                os.utime(stream.fileno())
+                if touch:
+                    os.utime(stream.fileno())
                 return stream
             except OSError:
                 stream.close()
+        except OSError:
+            pass
+        return None
+
+    def video_digest(self, file_id, size):
+        """Only read completed, size-checked entries; indexing isn't a playback."""
+        if not size or not 0 < size <= self.limit:
+            return None
+        try:
+            stream = self.open(file_id, size, touch=False)
+            if stream:
+                with stream:
+                    return hashlib.file_digest(stream, 'sha256').digest()
         except OSError:
             pass
         return None
@@ -130,17 +144,33 @@ class Writer:
                 pass
 
 
-def seed_video(file_id, size, path):
+def seed_video(file_id, size, path, *, cache=True, digest=False):
+    """Hash a local upload in the same pass as the optional LRU copy."""
+    writer = None
     try:
-        if not file_id or not size or path.stat().st_size != size:
+        length = path.stat().st_size
+        if not length or (size and length != size):
             return
-        writer = Disk.configured().reserve(file_id, size)
-        if writer:
+        if cache and file_id and size:
             try:
-                with path.open('rb') as src:
-                    while not writer.stream.closed and (chunk := src.read(65536)):
-                        writer.write(chunk)
-            finally:
-                writer.close()
-    except (OSError, ValueError):
+                writer = Disk.configured().reserve(file_id, size)
+            except ValueError:
+                pass
+        if not writer and not digest:
+            return
+        sha = hashlib.sha256() if digest else None
+        with path.open('rb') as src:
+            while chunk := src.read(65536):
+                if sha:
+                    sha.update(chunk)
+                if writer:
+                    writer.write(chunk)
+                    if writer.stream.closed and not sha:
+                        break
+            if sha and src.tell() == length:
+                return sha.digest()
+    except OSError:
         pass
+    finally:
+        if writer:
+            writer.close()

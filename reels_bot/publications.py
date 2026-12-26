@@ -100,6 +100,11 @@ class Publications:
                 watched INTEGER, seconds REAL NOT NULL, PRIMARY KEY(user,publication));
             CREATE INDEX IF NOT EXISTS playback_card ON playback(publication);
             CREATE INDEX IF NOT EXISTS bookmark_card ON bookmarks(publication);
+            -- One content digest per group and exact Telegram attachment, not per repost.
+            CREATE TABLE IF NOT EXISTS video_hashes(
+                chat INTEGER NOT NULL, exact TEXT NOT NULL, sha256 BLOB NOT NULL,
+                PRIMARY KEY(chat,exact));
+            CREATE INDEX IF NOT EXISTS video_content ON video_hashes(chat,sha256);
             -- Stable ID, date and vote key, but only expose a surviving delivery.
             CREATE VIEW IF NOT EXISTS cards AS
                 SELECT p.id,p.chat,p.message,p.published,d.id delivery,d.message live_message,
@@ -121,7 +126,7 @@ class Publications:
                     'SELECT kind,file_id FROM attachments WHERE publication=? ORDER BY position', (pid,))]
                 self.index(pid, chat, mid, url, files)
 
-    def index(self, pid, chat, mid, url, files):
+    def index(self, pid, chat, mid, url, files, video_digest=None):
         """Called inside the same write transaction as the publication."""
         link = link_key(url)
         signature = fingerprint(files, 'file_unique_id')
@@ -132,14 +137,48 @@ class Publications:
             UNION SELECT card FROM deliveries WHERE chat=? AND signature=?
             UNION SELECT card FROM deliveries WHERE chat=? AND exact=?)
             ORDER BY p.published,p.id''', (chat, link, chat, signature, chat, exact)).fetchall()
-        card, target = roots[0] if roots else (pid, mid)
+        card = roots[0][0] if roots else pid
         db.execute('''INSERT INTO deliveries(publication,chat,message,card,link,signature,exact)
             VALUES (?,?,?,?,?,?,?)''', (pid, chat, mid, card, link, signature, exact))
-        if not roots:
+        if roots:
+            self.merge(chat, [*roots, (pid, mid)], new=pid)
+        if video_digest and len(files) == 1 and files[0]['kind'] == 'video':
+            self.remember_video(chat, exact, video_digest)
+
+    def remember_video(self, chat, exact, digest):
+        db = self.db
+        added = db.execute('INSERT OR IGNORE INTO video_hashes VALUES (?,?,?)', (chat, exact, digest))
+        if not added.rowcount:
             return
-        # A URL and a Telegram identity can bridge two previously separate cards.
+        roots = db.execute('''SELECT id,message FROM publications WHERE id IN (
+            SELECT d.card FROM video_hashes h JOIN deliveries d USING(chat,exact)
+            WHERE h.chat=? AND h.sha256=?) ORDER BY published,id''', (chat, digest)).fetchall()
+        if len(roots) > 1:
+            self.merge(chat, roots)
+
+    def unhashed_videos(self):
+        """Close each read transaction before the caller starts file I/O."""
+        after = float('-inf')  # Imported publications may have negative IDs.
+        while True:
+            rows = self.db.execute('''SELECT d.publication,d.chat,d.exact,a.file_id,a.file_size
+                FROM deliveries d JOIN vidik_groups USING(chat)
+                JOIN attachments a USING(publication)
+                LEFT JOIN video_hashes h ON h.chat=d.chat AND h.exact=d.exact
+                WHERE d.publication>? AND d.exact IS NOT NULL AND h.sha256 IS NULL
+                AND a.position=0 AND a.kind='video' AND a.file_size>0
+                AND NOT EXISTS (SELECT 1 FROM attachments x WHERE x.publication=d.publication AND x.position>0)
+                ORDER BY d.publication LIMIT 100''', (after,)).fetchall()
+            if not rows:
+                return
+            after = rows[-1][0]
+            yield rows
+
+    def merge(self, chat, roots, new=None):
+        """Keep the original card and move all later cards' state in the same transaction."""
+        db = self.db
+        card, target = roots[0]
         changed = False
-        for other, message in [*roots[1:], (pid, mid)]:
+        for other, message in roots[1:]:
             db.execute('UPDATE deliveries SET card=? WHERE card=?', (card, other))
             # Legacy votes have no timestamps: the later publication wins conflicts.
             moved = db.execute('UPDATE OR REPLACE votes SET message=? WHERE chat=? AND message=?',
@@ -156,7 +195,7 @@ class Publications:
             # A normal repost only needs its own fresh keyboard.
             db.execute('''INSERT OR REPLACE INTO keyboard_updates
                 SELECT chat,message,? FROM deliveries WHERE card=? AND missing<2 AND (? OR publication=?)''',
-                (time.time_ns(), card, changed or len(roots)>1, pid))
+                (time.time_ns(), card, changed or new is None or len(roots)>2, new))
 
     def due(self, chat):
         # Rotate even failed batches so one inaccessible message cannot stall a chat.
@@ -185,7 +224,7 @@ class Publications:
         except sqlite3.Error:
             LOG.warning('Could not index participant')
 
-    def save(self, message, mid, url, author, files):
+    def save(self, message, mid, url, author, files, *, video_digest=None):
         chat = message.chat_id
         if chat not in self.chats:
             return
@@ -208,7 +247,7 @@ class Publications:
                 self.db.executemany('INSERT INTO attachments VALUES (?,?,?,?,?,?,?,?)',
                     [(row.lastrowid, i, item['kind'], item['file_id'], item.get('file_size'),
                       item.get('width'), item.get('height'), item.get('duration')) for i, item in enumerate(files)])
-                self.index(row.lastrowid, chat, mid, url, files)
+                self.index(row.lastrowid, chat, mid, url, files, video_digest)
             if getattr(user, 'id', None):
                 self.participant(chat, user)
         except sqlite3.Error:

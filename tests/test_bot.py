@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import hashlib
 import sqlite3
 import tempfile
 import unittest
@@ -183,6 +184,39 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.send_video.call_args.kwargs['message_thread_id'], 5)
         self.message.delete.assert_awaited_once()
         self.assertTrue(self.store.was_sent(-100, 7, URL))
+
+    async def test_same_bytes_different_links_and_ids_still_send_each_video(self):
+        service = ReelsBot(self.store, vidik_chats=[-100, -200])
+        content = b'A' * 65536 + b'B'
+        other = 'https://www.youtube.com/shorts/BGQWPY4IigY/'
+        changed = 'https://www.instagram.com/reel/Other/'
+
+        async def download(url, directory, cookies):
+            path = Path(directory) / 'video.mp4'
+            path.write_bytes(content if url != changed else content[:-1] + b'C')
+            return path
+
+        self.bot.send_video.side_effect = [
+            SimpleNamespace(message_id=i, video=SimpleNamespace(
+                file_id=f'file-{i}', file_unique_id=f'unique-{i}', file_size=len(content)))
+            for i in range(10, 15)]
+        with patch('reels_bot.bot.download', AsyncMock(side_effect=download)) as fetch, \
+                patch.dict('os.environ', VIDIK_CACHE_MB='0'):
+            for i, url in enumerate([URL, other, changed, other, other]):
+                self.message.message_id = i+1
+                self.message.chat_id = -200 if i == 4 else -100
+                await service.process(Job(self.message, [url], False), self.bot)
+        self.assertEqual(fetch.await_count, 4)
+        self.assertEqual(self.bot.send_video.await_count, 5)
+        self.assertEqual(self.bot.send_video.await_args_list[3].kwargs['video'], 'file-11')
+        self.assertEqual(self.store.db.execute('SELECT card FROM deliveries ORDER BY publication').fetchall(),
+                         [(1,), (1,), (3,), (1,), (5,)])
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM video_hashes WHERE sha256=?',
+                         (hashlib.sha256(content).digest(),)).fetchone(), (3,))
+        self.store.toggle_vote(-100, 11, 42, 0)
+        self.assertEqual(self.store.counts(-100, 10), [1,0,0,0])
+        self.assertEqual(self.store.counts(-100, 12), [0,0,0,0])
+        self.assertEqual(self.store.counts(-200, 14), [0,0,0,0])
 
     async def test_download_failure_never_deletes(self):
         with patch('reels_bot.bot.download', AsyncMock(side_effect=DownloadError('no'))):
@@ -421,6 +455,8 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
                          [(42, 99), (42, 101)])
         self.assertEqual(self.bot.send_video.await_count, 2)
         self.assertEqual(self.store.db.execute('SELECT live_message FROM cards').fetchall(), [(99,)])
+        self.assertEqual(self.store.db.execute('SELECT sha256 FROM video_hashes').fetchall(),
+                         [(hashlib.sha256(b'test music mp4').digest(),)])
         self.store.toggle_vote(-100, 101, 42, 0)
         await self.service.sync_keyboard(self.bot)
         edit = self.bot.edit_message_reply_markup.call_args.kwargs
