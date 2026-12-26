@@ -9,5 +9,3 @@ frontend/node_modules
 frontend/dist
 !backend/requirements.txt
 !backend/*.py
-# Operator diagnostic, run via stdin in the bot container.
-backend/probe.py
