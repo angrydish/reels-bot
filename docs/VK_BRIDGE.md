@@ -1,8 +1,8 @@
-# Мост ВК → Telegram (первая версия)
+# Мост ВК → Telegram
 
-В комплекте объединены последние исправления пропорций Instagram, фотоальбомы TikTok с отдельной музыкой и новый мост. GitHub Actions и production pipeline **не изменены**. Без `VK_GROUP_TOKEN` бот работает как прежде.
+Мост входит в обычный образ бота и работает в том же процессе. Без `VK_GROUP_TOKEN` он выключен. Для подключения не нужны Mini App или дополнительный контейнер.
 
-## Что работает в коде
+## Как работает мост
 
 Доверенный пользователь отправляет публичный клип/видео ВК или вложение `video` в сообщения сообщества либо беседу с сообществом-ботом. Бот скачивает сам файл и отправляет в заранее привязанный Telegram-чат/тему тем же Telegram-ботом. До трёх разных видео на входящее сообщение.
 
@@ -55,42 +55,16 @@ VK_ALLOWED_USER_IDS=11111111,22222222
 - Сбой ВК не выключает Telegram-бота: Long Poll переподключается с паузой до 30 секунд. Healthcheck контейнера по-прежнему оценивает Telegram, состояние ВК смотри через `/vk_links` и безопасные логи.
 - Исходные сообщения ВК не удаляются. Видео не отправляются назад в ВК, поэтому двусторонний цикл не возникает.
 
-## Ручная сборка на существующем VPS
+## Применение настроек
 
-Ничего не устанавливается автоматически. Не запускай старый проект из `/root/reels-bot` и не запускай второй Telegram polling-процесс с тем же токеном.
-
-1. Распакуй исходники **в отдельный новый каталог**, например `/opt/reels-bot-src-1.2.0`, не поверх runtime `/opt/reels-bot`. В архиве нет рабочих `.env`, cookies или базы.
-2. Собери локальный образ и запусти тесты **до остановки бота**. Сборка потребляет память/диск: проверь запас, не запускай при нехватке ресурсов. На сервере не выполняй глобальный Docker prune.
+При первой установке выполни [быстрый запуск](../README.md#быстрый-запуск) после заполнения `.env`. Если бот уже запущен через `compose.yaml`, измени только `VK_*` в существующем `.env` и пересоздай бота с текущим локальным образом:
 
 ```bash
-cd /opt/reels-bot-src-1.2.0
-docker build -t reels-bot:manual-1.2.0 .
-docker run --rm --network none --memory=384m --cpus=1 --pids-limit=64 \
-  --read-only --cap-drop ALL --security-opt no-new-privileges \
-  --mount type=volume,destination=/tmp \
-  -v "$PWD/tests:/app/tests:ro" -v "$PWD/deploy:/app/deploy:ro" \
-  -v "$PWD/tools:/app/tools:ro" \
-  reels-bot:manual-1.2.0 python -m unittest discover -s tests -q
+docker compose up -d --no-build --pull never --force-recreate bot
+docker compose ps bot
 ```
 
-3. В **существующем runtime** `/opt/reels-bot` сохрани копию `.env` (не печатай его), аккуратно допиши только `VK_*`. Не заменяй cookies и существующие настройки. Перед запуском нового образа останови только сервис бота и скопируй `data/` вместе с SQLite WAL/SHM в резервный каталог. Сохрани также текущий image ID для ручного rollback.
-4. Из `/opt/reels-bot` используй существующий production Compose и **тот же project name `reels-bot`**:
-
-```bash
-cd /opt/reels-bot
-docker inspect reels-bot-bot-1 --format '{{.Image}}'
-# Запиши выведенный image ID для rollback.
-BOT_IMAGE=reels-bot:manual-1.2.0 docker compose --project-name reels-bot \
-  -f compose.prod.yaml stop bot
-# Теперь сделай согласованную копию data/ в отдельный backup-каталог.
-BOT_IMAGE=reels-bot:manual-1.2.0 docker compose --project-name reels-bot \
-  -f compose.prod.yaml up -d --no-build --pull never --force-recreate bot
-docker inspect reels-bot-bot-1 --format '{{.State.Health.Status}}'
-```
-
-Дождись `healthy`, проверь `/status`, затем настройки моста и тестовый ролик. При ошибке повтори `up` с `BOT_IMAGE=sha256:<сохранённый-image-id>`, **не откатывая базу**. На новом сервере с нуля можно использовать `docker compose up -d --build --pull never` из корня исходников после настройки `.env`.
-
-Ручная установка **не обновляет** GitHub Release/GHCR и `.deployment/current.json` автоматического деплойера. Не запускай параллельно автоматический деплой: он может поставить прежний образ. Сохрани текущий ручной тег и предыдущий образ для отката.
+Дождись `healthy`, проверь `/status`, затем `/vk_links` в целевом чате. Для установки через `update.sh` добавь параметры перед [обновлением на новый релиз](DEPLOYMENT.md#установка-конкретной-версии). Обычный `restart` не перечитывает `.env`.
 
 ## Проверка перед реальным использованием
 

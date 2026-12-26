@@ -3,7 +3,8 @@ name: CI
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, edited, ready_for_review]
+    # Metadata edits run pr-policy.yml independently of this required code check.
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
 
 permissions:
@@ -18,34 +19,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  policy:
-    name: PR policy
+  manual-policy:
+    if: github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/pr-policy.yml
+
+  plan:
+    name: Select tests
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       bot: ${{ steps.scope.outputs.bot }}
       web: ${{ steps.scope.outputs.web }}
       caddy: ${{ steps.scope.outputs.caddy }}
+      rollback: ${{ steps.scope.outputs.rollback }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Check commit privacy and scan for secrets
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || 'origin/main' }}
-          TIP: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          python3 tools/check_privacy.py "$BASE..$TIP"
-          curl --fail --silent --show-error --location \
-            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
-            --output "$RUNNER_TEMP/gitleaks.tar.gz"
-          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check
-          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
-          "$RUNNER_TEMP/gitleaks" git --redact=100 --log-opts="$BASE..$TIP"
-          "$RUNNER_TEMP/gitleaks" dir --redact=100 .
-      - name: Check version, changelog and Conventional Commit title
-        run: python3 tools/release.py policy
       - name: Select checks for the merged tree
         id: scope
         env:
@@ -55,21 +46,13 @@ jobs:
             git diff --check "$BASE" HEAD
             git diff --name-only --no-renames -z "$BASE" HEAD | python3 tools/ci_scope.py >> "$GITHUB_OUTPUT"
           else
-            printf 'bot=true\nweb=true\ncaddy=true\n' >> "$GITHUB_OUTPUT"
+            printf 'bot=true\nweb=true\ncaddy=true\nrollback=true\n' >> "$GITHUB_OUTPUT"
           fi
-      - name: Lint workflow (verified actionlint binary)
-        run: |
-          curl --fail --silent --show-error --location \
-            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
-            --output "$RUNNER_TEMP/actionlint.tar.gz"
-          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check
-          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
-          "$RUNNER_TEMP/actionlint" -color
 
   bot:
-    name: Bot and Docker rollback
-    needs: policy
-    if: needs.policy.outputs.bot == 'true'
+    name: Bot tests
+    needs: plan
+    if: needs.plan.outputs.bot == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -88,11 +71,12 @@ jobs:
       - uses: ./.github/actions/test-image
         with:
           image: reels-bot:ci
+          rollback: ${{ needs.plan.outputs.rollback }}
 
   web:
     name: Web API and Chromium
-    needs: policy
-    if: needs.policy.outputs.web == 'true'
+    needs: plan
+    if: needs.plan.outputs.web == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -116,8 +100,8 @@ jobs:
 
   caddy:
     name: Caddy
-    needs: policy
-    if: needs.policy.outputs.caddy == 'true'
+    needs: plan
+    if: needs.plan.outputs.caddy == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -132,7 +116,7 @@ jobs:
   test:
     name: Tests (1 CPU, 384 MiB)
     if: always()
-    needs: [policy, bot, web, caddy]
+    needs: [plan, bot, web, caddy]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
@@ -140,7 +124,9 @@ jobs:
         env:
           JOBS: ${{ toJSON(needs) }}
         run: |
-          jq -e '.policy.result == "success" and
-            ([.policy.outputs as $plan | to_entries[] | select(.key != "policy") |
+          jq -e '.plan.result == "success" and
+            (.plan.outputs.rollback == "false" or
+              (.plan.outputs.rollback == "true" and .plan.outputs.bot == "true")) and
+            ([.plan.outputs as $plan | to_entries[] | select(.key != "plan") |
               ($plan[.key] == "true" and .value.result == "success") or
               ($plan[.key] == "false" and .value.result == "skipped")] | all)' <<< "$JOBS"

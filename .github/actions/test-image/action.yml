@@ -4,6 +4,9 @@ inputs:
   image:
     description: Local image to test, without rebuilding it
     required: true
+  rollback:
+    description: Run isolated Docker rollout and rollback scenarios
+    default: 'true'
 runs:
   using: composite
   steps:
@@ -38,6 +41,7 @@ runs:
           -v "$PWD/tests:/app/tests:ro" -v "$PWD/deploy:/app/deploy:ro" -v "$PWD/tools:/app/tools:ro" \
           "$TEST_IMAGE" python -m unittest discover -s tests -v
     - name: Isolated real Docker rollout and rollback
+      if: inputs.rollback != 'false'
       shell: bash
       env:
         TEST_IMAGE: ${{ inputs.image }}

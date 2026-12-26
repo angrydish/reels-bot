@@ -3,12 +3,13 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy.deploy import DeploymentError, IMAGE_SOURCE
-from deploy.update import MiniApp, Updater
+from deploy.update import Updater
 
 
 def main(image):
@@ -25,8 +26,10 @@ def main(image):
         (root / 'data' / 'sentinel').write_text('preserved')
         # Distinct local IDs sharing all filesystem layers.
         tags = [prefix + ':' + name for name in ('bot','web','caddy','bad')]
-        common = {'network_mode': 'none', 'command': ['sleep','300'], 'stop_grace_period': '1s',
-                  'healthcheck': {'test': ['CMD','true'], 'interval': '1s', 'retries': 2}}
+        # Override the bot image's long startup grace period for the sandbox services.
+        common = {'network_mode': 'none', 'init': True, 'command': ['sleep','300'], 'stop_grace_period': '1s',
+                  'healthcheck': {'test': ['CMD','true'], 'interval': '500ms', 'retries': 2,
+                                  'start_period': '1s', 'start_interval': '500ms'}}
         bot = dict(common, image='${BOT_IMAGE}', env_file='.env', environment={'VIDIK_ENABLED':'${VIDIK_ENABLED}'})
         server = ("from http.server import BaseHTTPRequestHandler,HTTPServer\n"
                   "assert open('/run/secrets/bot_token').read()=='smoke-only'\n"
@@ -66,7 +69,7 @@ def main(image):
                 assert not self.miniapp.compose('ps','--quiet','web')
                 return super().backup(previous)
 
-        updater = Sandbox(root)
+        updater = Sandbox(root, sleep=lambda _: time.sleep(0.25))
         def image_id(ref):
             return updater.docker('image','inspect','--format','{{.Id}}',ref)
 

@@ -1,4 +1,4 @@
-"""Prepare shared mounts in the source-built bot before starting polling."""
+"""Prepare shared mounts for Mini App when launched via the checkout's compose.yaml."""
 import os
 from pathlib import Path
 

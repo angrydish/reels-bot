@@ -7,5 +7,5 @@
 !frontend/public/
 frontend/node_modules
 frontend/dist
-!backend/
-backend/__pycache__
+!backend/requirements.txt
+!backend/*.py

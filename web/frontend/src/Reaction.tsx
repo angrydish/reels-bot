@@ -1,5 +1,3 @@
-import React from 'react'
-
 // Embedded icons also work in WebViews without a color emoji font.
 const shapes = [
   <g>

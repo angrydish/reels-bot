@@ -16,4 +16,4 @@
 - [ ] Нет `.env`, cookies, баз данных или приватных ключей.
 - [ ] Учтены совместимость SQLite и возможность отката образа.
 
-<!-- После squash merge автоматически выпускаются тег, private GHCR package, GitHub Release и production deployment. -->
+<!-- После squash merge Actions публикует три образа GHCR, тег и GitHub Release. Обновление VPS по умолчанию ручное. -->

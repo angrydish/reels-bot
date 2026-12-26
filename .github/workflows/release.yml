@@ -105,6 +105,9 @@ jobs:
       - uses: ./.github/actions/test-image
         with:
           image: ${{ env.IMAGE }}
+          # PR checks cover deployment changes. Still test the exact release image;
+          # repeat the Docker scenarios only for manual runs or an actual deployment.
+          rollback: ${{ github.event_name == 'workflow_dispatch' || vars.AUTO_DEPLOY == 'true' }}
       - name: Test and publish Web
         uses: ./.github/actions/miniapp
         with:
