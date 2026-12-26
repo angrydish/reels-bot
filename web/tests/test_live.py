@@ -30,13 +30,13 @@ class API(unittest.TestCase):
         self.store.close()
         self.store.db = self.db
         self.db.row_factory = sqlite3.Row
-        archive = Publications(self.db, [-101, -102])
+        self.archive = Publications(self.db, [-101, -102])
         for i, chat in enumerate([-101, -102, -101], 1):
             author = SimpleNamespace(id=i, full_name='Аня')
             message = SimpleNamespace(chat_id=chat, message_id=10+i, sender_chat=None, from_user=author)
             self.store.register(chat, i)
-            archive.save(message, i, 'https://www.instagram.com/p/Example/', 'Аня',
-                         [{'kind':'video','file_id':'private-file'}])
+            self.archive.save(message, i, f'https://www.instagram.com/p/Example{i}/', 'Аня',
+                              [{'kind':'video','file_id':f'private-file{i}', 'file_unique_id':f'uid{i}'}])
         self.allowed = {-101}
         self.calls = []
         self.tg = Telegram('test-only')
@@ -123,9 +123,10 @@ class API(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             self.tg.disk = Disk(root, 30*MIB)
             self.db.execute('UPDATE attachments SET file_size=?',(21*MIB,))
-            with self.tg.disk.path('private-file').open('wb') as f:
-                f.write(b'hello')
-                f.truncate(21*MIB)
+            for i in (1, 3):
+                with self.tg.disk.path(f'private-file{i}').open('wb') as f:
+                    f.write(b'hello')
+                    f.truncate(21*MIB)
             self.assertFalse(self.client.get('/api/feed').json()['posts'][0]['files'][0]['large'])
             url = '/api/posts/1/media/0'
             response = self.client.get(url, headers={'Range':'bytes=1-3'})
@@ -189,12 +190,77 @@ class API(unittest.TestCase):
             self.assertFalse(list(disk.root.glob('*.part')))
             self.assertTrue(disk.path('one').exists())
 
+    def share(self, mid, url, unique, chat=-101):
+        user = SimpleNamespace(id=4, full_name='Петя')
+        msg = SimpleNamespace(chat_id=chat, message_id=100+mid, sender_chat=None, from_user=user)
+        self.store.register(chat, mid)
+        self.archive.save(msg, mid, url, user.full_name, [
+            dict(kind='video', file_id=f'ref{mid}', file_unique_id=unique)])
+
+    def test_group_card_and_synchronized_votes(self):
+        self.login()
+        self.client.post('/api/posts/1/progress?watched=true').raise_for_status()
+        self.client.post('/api/posts/1/bookmark?saved=true').raise_for_status()
+        self.store.toggle_vote(-101, 1, 3, 0)
+        self.share(4, 'https://instagram.com/reels/Example1/?igsh=abc', 'alias')
+        self.share(5, 'https://www.instagram.com/p/Other/', 'alias')
+        self.share(6, 'https://www.instagram.com/p/Other/', 'alias', chat=-102)
+        feed = self.client.get('/api/feed?sort=personal').json()
+        self.assertEqual(feed['unseen'], 1)
+        self.assertEqual([p['id'] for p in feed['posts']], [3, 1])
+        card, = self.client.get('/api/feed?sort=saved').json()['posts']
+        self.assertTrue(card['watched'])
+        self.assertEqual((card['author'], card['shares'], card['others']), ('Аня', 3, ['Петя']))
+        self.assertEqual(self.store.counts(-102, 6), [0,0,0,0])
+        self.assertEqual(self.store.toggle_vote(-101, 5, 3, 1), [0,1,0,0])
+        self.assertEqual(self.store.counts(-101, 4), [0,1,0,0])
+        self.db.execute('DELETE FROM keyboard_updates')
+        self.db.commit()
+        voters = self.client.post('/api/posts/1/vote?reaction=2').json()
+        self.assertEqual([(v['id'],v['reaction']) for v in voters], [(1,2),(3,1)])
+        self.assertEqual(self.client.get('/api/stats').json()['metrics'], [2,1,1])
+        self.assertEqual([tuple(r) for r in self.db.execute(
+            'SELECT chat,message FROM keyboard_updates ORDER BY message')], [(-101,1),(-101,4),(-101,5)])
+        self.assertEqual(self.store.toggle_vote(-101, 4, 1, 2), [0,1,0,0])
+        self.assertEqual(self.client.get('/api/posts/5/media/0').status_code, 404)
+
+    def test_last_deleted_copy_hides_all_routes_and_repost_keeps_progress(self):
+        self.login()
+        self.share(4, 'https://www.instagram.com/p/Example1/', 'copy')
+        self.client.post('/api/posts/1/progress?watched=true').raise_for_status()
+        self.client.post('/api/posts/1/bookmark?saved=true').raise_for_status()
+        self.client.post('/api/posts/1/vote?reaction=2').raise_for_status()
+        def deleted(mid):
+            self.archive.record_checks(-101, {mid: True})
+        deleted(1)
+        self.assertEqual(self.client.get('/api/feed?sort=saved').json()['posts'][0]['shares'], 2)
+        deleted(1)
+        card, = self.client.get('/api/feed?sort=saved').json()['posts']
+        self.assertEqual((card['id'], card['author'], card['shares'], card['vote']), (1, 'Петя', 1, 2))
+        with patch.object(self.tg, 'stream', return_value={}) as stream:
+            self.client.get('/api/posts/1/media/0').raise_for_status()
+            self.assertEqual(stream.call_args.args[0]['file_id'], 'ref4')
+            self.assertEqual(stream.call_args.args[2], (-101, 4))
+        deleted(4)
+        deleted(4)
+        for sort in ('history', 'saved'):
+            self.assertFalse(self.client.get('/api/feed?sort='+sort).json()['posts'])
+        self.assertEqual(self.client.get('/api/stats').json()['metrics'], [0,0,0])
+        self.assertEqual(self.client.get('/api/stats').json()['watched'], 0)
+        for path in ('media/0','voters','avatar/1'):
+            self.assertEqual(self.client.get('/api/posts/1/'+path).status_code, 404)
+        self.assertEqual(self.client.post('/api/posts/1/vote?reaction=1').status_code, 404)
+        self.share(5, 'https://www.instagram.com/p/Example1/', 'new')
+        card, = self.client.get('/api/feed?sort=saved').json()['posts']
+        self.assertEqual((card['id'], card['watched'], card['shares']), (1, True, 1))
+
     def test_pagination_filters_before_limit(self):
         self.login()
         with self.db:
             self.db.executemany('''INSERT INTO publications(chat,message,source,published,author,platform,url)
                 VALUES (?,?,?,1,'Автор','instagram','https://example.com')''',
                 [(-101 if i%2 else -102,i,i) for i in range(10,60)])
+        Publications(self.db, [-101, -102])
         first = self.client.get('/api/feed').json()
         last = self.client.get('/api/feed?offset=20').json()
         self.assertTrue(first['more'])
@@ -231,6 +297,7 @@ class API(unittest.TestCase):
             self.db.executemany('''INSERT INTO publications(id,chat,message,source,published,author,platform,url)
                 VALUES (?,-101,?,?,1,'Автор','instagram','https://example.com')''',
                 [(-i,i,i) for i in range(10,55)])
+        Publications(self.db, [-101, -102])
         ids, cursor = [], ''
         while True:
             page=self.client.get('/api/feed?sort=personal&cursor='+cursor).json()

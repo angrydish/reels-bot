@@ -52,6 +52,29 @@ async def thumbnail(path):
 
 
 class MTUpload(MTClient):
+    async def check_messages(self, chat, ids):
+        """Only an explicit MessageEmpty is evidence; ignore omitted IDs."""
+        from pyrogram import raw, utils
+        from pyrogram.errors import FloodWait
+
+        try:
+            client = await self.connect()
+            peer = await client.resolve_peer(chat)
+            messages = [raw.types.InputMessageID(id=mid) for mid in ids]
+            if isinstance(peer, raw.types.InputPeerChannel):
+                channel = raw.types.InputChannel(channel_id=peer.channel_id, access_hash=peer.access_hash)
+                query = raw.functions.channels.GetMessages(channel=channel, id=messages)
+            elif isinstance(peer, raw.types.InputPeerChat):
+                query = raw.functions.messages.GetMessages(id=messages)
+            else:
+                raise ValueError('Expected a group')
+            result = await client.invoke(query)
+            return {m.id: isinstance(m, raw.types.MessageEmpty) for m in result.messages
+                    if m.id in ids and (m.peer_id is None or utils.get_peer_id(m.peer_id) == chat)}
+        except FloodWait as exc:
+            self.resume_at = time.monotonic() + exc.value
+            raise
+
     @classmethod
     def configured(cls, token):
         api_id = os.getenv('VIDIK_API_ID', '').strip()

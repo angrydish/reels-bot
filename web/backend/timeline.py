@@ -20,7 +20,7 @@ def bounds(chats, days, history=False):
 
 def page(db, chats, uid, sort, offset, days, cursor='', mt=False, disk=None):
     where, args = bounds(chats, days)
-    join = 'FROM publications p LEFT JOIN playback h ON h.publication=p.id AND h.user=?'
+    join = 'FROM cards p LEFT JOIN playback h ON h.publication=p.id AND h.user=?'
     unseen = db.execute(f'SELECT count(*) {join} WHERE {where} AND h.watched IS NULL',
                         (uid, *args)).fetchone()[0]
     if sort == 'saved':
@@ -60,13 +60,23 @@ def page(db, chats, uid, sort, offset, days, cursor='', mt=False, disk=None):
     for row in rows[:limit]:
         pid = row['id']
         media = db.execute('SELECT position,kind,file_size,file_id FROM attachments WHERE publication=? ORDER BY position',
-                           (pid,))
+                           (row['delivery'],))
         files = [{'kind': m['kind'], 'src': f"/api/posts/{pid}/media/{m['position']}",
                   'large': (m['file_size'] or 0) > 20 * 1024**2 and not mt and not (
                       disk and disk.limit and disk.path(m['file_id']).is_file())} for m in media]
         chat = str(row['chat'])
-        link = f"https://t.me/c/{chat[4:]}/{row['message']}" if chat.startswith('-100') else row['url']
+        link = f"https://t.me/c/{chat[4:]}/{row['live_message']}" if chat.startswith('-100') else row['url']
+        shares = db.execute('''SELECT count(*) FROM deliveries
+            WHERE card=? AND missing<2''', (pid,)).fetchone()[0]
+        others = []
+        if shares > 1:
+            others = [name for name, in db.execute('''SELECT p.author FROM deliveries d
+                JOIN publications p ON p.id=d.publication WHERE d.card=? AND d.missing<2
+                AND NOT (p.author_id IS ? AND (p.author_id IS NOT NULL OR p.author=?))
+                GROUP BY p.author_id,CASE WHEN p.author_id IS NULL THEN p.author END
+                ORDER BY min(p.id) LIMIT 3''', (pid, row['author_id'], row['author']))]
         posts.append(dict(id=pid, author=row['author'], authorId=row['author_id'],
+                          shares=shares, others=others,
                           watched=row['watched'] is not None,
                           chat=dict(id=chat, name=row['chat_title'] or 'Группа'), title=row['platform'],
                           link=link, files=files, score=row['score'], saved=bool(row['saved']),
@@ -87,11 +97,11 @@ def page(db, chats, uid, sort, offset, days, cursor='', mt=False, disk=None):
 
 def summary(db, chats, uid, days):
     where, args = bounds(chats, days)
-    base = f'''FROM publications p LEFT JOIN votes v USING(chat,message)
+    base = f'''FROM cards p LEFT JOIN votes v USING(chat,message)
                LEFT JOIN participants u ON u.chat=p.chat AND u.user=v.user WHERE {where}'''
     counts = db.execute(f'''SELECT count(CASE WHEN p.author_id=? THEN v.user END),
         count(CASE WHEN v.user=? THEN 1 END) {base}''', (uid, uid, *args)).fetchone()
-    saved = db.execute(f'''SELECT count(*) FROM bookmarks b JOIN publications p ON p.id=b.publication
+    saved = db.execute(f'''SELECT count(*) FROM bookmarks b JOIN cards p ON p.id=b.publication
         WHERE b.user=? AND {where}''', (uid, *args)).fetchone()[0]
 
     def leaders(person, condition, *extra, limit=3):
@@ -102,7 +112,7 @@ def summary(db, chats, uid, days):
         return [list(row) for row in rows]
 
     history, params = bounds(chats, days, history=True)
-    watched = db.execute(f'''SELECT count(*) FROM playback h JOIN publications p ON p.id=h.publication
+    watched = db.execute(f'''SELECT count(*) FROM playback h JOIN cards p ON p.id=h.publication
         WHERE h.user=? AND {history}''', (uid, *params)).fetchone()[0]
     return dict(watched=watched, metrics=[*counts, saved], authors=leaders('author', 'p.author_id IS NOT NULL', limit=50),
                 fans=leaders('voter', 'p.author_id=? AND v.user<>?', uid, uid),

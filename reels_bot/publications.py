@@ -1,8 +1,12 @@
-"""Optional, per-group publication index. Media stays in Telegram."""
+"""One card per group and media item, with a record of every Telegram delivery."""
+import hashlib
+import json
 import logging
 import sqlite3
 import time
 from urllib.parse import urlsplit
+
+from reels_bot.core import normalize_url
 
 LOG = logging.getLogger(__name__)
 
@@ -11,7 +15,7 @@ def attachment(message, kind):
     value = message.get(kind) if isinstance(message, dict) else getattr(message, kind, None)
     if kind == 'photo' and value:
         value = value[-1]
-    fields = ('file_id', 'file_size', 'width', 'height', 'duration')
+    fields = ('file_id', 'file_unique_id', 'file_size', 'width', 'height', 'duration')
     return {'kind': kind, **{k: value.get(k) if isinstance(value, dict) else getattr(value, k, None)
                              for k in fields}}
 
@@ -24,6 +28,41 @@ def rich_files(result):
         elif block['type'] == 'audio':
             files.append(attachment(block, 'audio'))
     return files
+
+
+def link_key(url):
+    link = normalize_url(url)
+    if not link:
+        return None  # An unknown/empty URL in imported history is not an identity.
+    if link.startswith('https://www.instagram.com/'):
+        return 'instagram:' + link.split('/')[-2]
+    if link.startswith('https://www.tiktok.com/') and not link.startswith('https://www.tiktok.com/t/'):
+        return 'tiktok:' + link.split('/')[-2]
+    return link
+
+
+def fingerprint(files, field):
+    # Match the entire ordered album, never a shared cover or soundtrack.
+    if not files or not all(f.get(field) for f in files):
+        return None
+    data = [(f['kind'], f[field]) for f in files]
+    return hashlib.sha256(json.dumps(data).encode()).hexdigest()
+
+
+def legacy_file(kind, fid):
+    item = dict(kind=kind, file_id=fid)
+    if kind in ('video', 'audio'):
+        # A document's identity survives a refreshed Telegram file reference.
+        # Do not guess photo identities from thumbnails or unfamiliar formats.
+        try:
+            from pyrogram.file_id import FileId, FileUniqueId, FileUniqueType
+            media_id = FileId.decode(fid).media_id
+            if media_id:
+                item['file_unique_id'] = FileUniqueId(
+                    file_unique_type=FileUniqueType.DOCUMENT, media_id=media_id).encode()
+        except Exception:
+            pass  # The URL and exact file_id are still usable.
+    return item
 
 
 class Publications:
@@ -56,10 +95,85 @@ class Publications:
                 chat INTEGER, message INTEGER, revision INTEGER, PRIMARY KEY(chat,message));
             CREATE TABLE IF NOT EXISTS bookmarks(
                 user INTEGER, publication INTEGER, PRIMARY KEY(user,publication));
+            CREATE TABLE IF NOT EXISTS playback(
+                user INTEGER NOT NULL, publication INTEGER NOT NULL, touched INTEGER NOT NULL,
+                watched INTEGER, seconds REAL NOT NULL, PRIMARY KEY(user,publication));
+            CREATE INDEX IF NOT EXISTS playback_card ON playback(publication);
+            CREATE INDEX IF NOT EXISTS bookmark_card ON bookmarks(publication);
+            -- Stable ID, date and vote key, but only expose a surviving delivery.
+            CREATE VIEW IF NOT EXISTS cards AS
+                SELECT p.id,p.chat,p.message,p.published,d.id delivery,d.message live_message,
+                       d.author,d.author_id,d.chat_title,d.platform,d.url,d.source
+                FROM publications p JOIN publications d ON d.id=(
+                    SELECT x.publication FROM deliveries x JOIN publications original ON original.id=x.publication
+                    WHERE x.card=p.id AND x.missing<2 ORDER BY original.published,x.publication LIMIT 1)
+                    AND d.chat=p.chat;
         ''')
         with db:
             db.execute('DELETE FROM vidik_groups')
             db.executemany('INSERT INTO vidik_groups VALUES (?)', [(chat,) for chat in self.chats])
+            # Also picks up messages written by an older bot during a rollback.
+            for pid, chat, mid, url in db.execute('''SELECT id,chat,message,url FROM publications p
+                    JOIN vidik_groups USING(chat) WHERE NOT EXISTS (
+                        SELECT 1 FROM deliveries WHERE publication=p.id)
+                    ORDER BY published,id'''):
+                files = [legacy_file(k, fid) for k, fid in db.execute(
+                    'SELECT kind,file_id FROM attachments WHERE publication=? ORDER BY position', (pid,))]
+                self.index(pid, chat, mid, url, files)
+
+    def index(self, pid, chat, mid, url, files):
+        """Called inside the same write transaction as the publication."""
+        link = link_key(url)
+        signature = fingerprint(files, 'file_unique_id')
+        exact = fingerprint(files, 'file_id')  # Historical rows have no file_unique_id.
+        db = self.db
+        roots = db.execute('''SELECT p.id,p.message FROM publications p WHERE p.id IN (
+            SELECT card FROM deliveries WHERE chat=? AND link=?
+            UNION SELECT card FROM deliveries WHERE chat=? AND signature=?
+            UNION SELECT card FROM deliveries WHERE chat=? AND exact=?)
+            ORDER BY p.published,p.id''', (chat, link, chat, signature, chat, exact)).fetchall()
+        card, target = roots[0] if roots else (pid, mid)
+        db.execute('''INSERT INTO deliveries(publication,chat,message,card,link,signature,exact)
+            VALUES (?,?,?,?,?,?,?)''', (pid, chat, mid, card, link, signature, exact))
+        if not roots:
+            return
+        # A URL and a Telegram identity can bridge two previously separate cards.
+        changed = False
+        for other, message in [*roots[1:], (pid, mid)]:
+            db.execute('UPDATE deliveries SET card=? WHERE card=?', (card, other))
+            # Legacy votes have no timestamps: the later publication wins conflicts.
+            moved = db.execute('UPDATE OR REPLACE votes SET message=? WHERE chat=? AND message=?',
+                               (target, chat, message))
+            changed |= moved.rowcount > 0
+            db.execute('UPDATE OR REPLACE bookmarks SET publication=? WHERE publication=?', (card, other))
+            db.execute('''INSERT INTO playback SELECT user,?,touched,watched,seconds FROM playback
+                WHERE publication=? ON CONFLICT(user,publication) DO UPDATE SET
+                touched=max(playback.touched,excluded.touched),
+                watched=coalesce(max(playback.watched,excluded.watched),playback.watched,excluded.watched)''',
+                (card, other))
+            db.execute('DELETE FROM playback WHERE publication=?', (other,))
+        if db.execute('SELECT 1 FROM votes WHERE chat=? AND message=?', (chat, target)).fetchone():
+            # A normal repost only needs its own fresh keyboard.
+            db.execute('''INSERT OR REPLACE INTO keyboard_updates
+                SELECT chat,message,? FROM deliveries WHERE card=? AND missing<2 AND (? OR publication=?)''',
+                (time.time_ns(), card, changed or len(roots)>1, pid))
+
+    def due(self, chat):
+        # Rotate even failed batches so one inaccessible message cannot stall a chat.
+        now = int(time.time())
+        with self.db:
+            ids = [mid for mid, in self.db.execute('''SELECT message FROM deliveries
+                WHERE chat=? AND checked<=? AND missing<2 AND message>0
+                ORDER BY checked,publication LIMIT 50''', (chat, now-300))]
+            self.db.executemany('UPDATE deliveries SET checked=? WHERE chat=? AND message=?',
+                                [(now, chat, mid) for mid in ids])
+        return ids
+
+    def record_checks(self, chat, results):
+        with self.db:
+            self.db.executemany('''UPDATE deliveries SET missing=CASE WHEN ? THEN missing+1 ELSE 0 END
+                WHERE chat=? AND message=? AND missing<2''',
+                [(deleted, chat, mid) for mid, deleted in results.items()])
 
     def participant(self, chat, user):
         if chat not in self.chats or not getattr(user, 'full_name', None):
@@ -94,6 +208,7 @@ class Publications:
                 self.db.executemany('INSERT INTO attachments VALUES (?,?,?,?,?,?,?,?)',
                     [(row.lastrowid, i, item['kind'], item['file_id'], item.get('file_size'),
                       item.get('width'), item.get('height'), item.get('duration')) for i, item in enumerate(files)])
+                self.index(row.lastrowid, chat, mid, url, files)
             if getattr(user, 'id', None):
                 self.participant(chat, user)
         except sqlite3.Error:

@@ -219,12 +219,9 @@ def configure(app, *, telegram=None, database=None):
     if not groups or max(groups) >= 0 or not tg.token:
         raise RuntimeError('Missing Vidik group or token')
     db = database or sqlite3.connect('file:/data/bot.sqlite3?mode=rw', uri=True, timeout=1)
-    db.execute('''CREATE TABLE IF NOT EXISTS playback(
-        user INTEGER NOT NULL, publication INTEGER NOT NULL, touched INTEGER NOT NULL,
-        watched INTEGER, seconds REAL NOT NULL, PRIMARY KEY(user,publication))''')
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA cache_size=-1024')
-    for table in ('vidik_groups', 'publications', 'attachments', 'participants', 'votes', 'bookmarks', 'keyboard_updates'):
+    for table in ('vidik_groups', 'cards', 'attachments', 'participants', 'votes', 'bookmarks', 'keyboard_updates', 'playback'):
         db.execute(f'SELECT 1 FROM {table} LIMIT 0')
     def enabled(chat):
         return chat in groups and db.execute('SELECT 1 FROM vidik_groups WHERE chat=?', (chat,)).fetchone()
@@ -285,10 +282,13 @@ def configure(app, *, telegram=None, database=None):
         return chats
 
     async def publication(pid: int, user=Depends(identity)):
-        row = db.execute('SELECT * FROM publications WHERE id=?', (pid,)).fetchone()
+        row = db.execute('SELECT chat FROM cards WHERE id=?', (pid,)).fetchone()
         if not row or not enabled(row['chat']) or not await tg.member(row['chat'], user['id']):
             raise HTTPException(404)
-        return row
+        post = db.execute('SELECT * FROM cards WHERE id=? AND chat=?', (pid, row['chat'])).fetchone()
+        if not post:
+            raise HTTPException(404)
+        return post
 
     @app.get('/api/feed')
     async def feed(sort: str = 'new', offset: int = 0, days: int = 0,
@@ -334,7 +334,9 @@ def configure(app, *, telegram=None, database=None):
                 name = (user['first_name'] + ' ' + user.get('last_name', '')).strip()
                 db.execute('INSERT OR REPLACE INTO participants VALUES (?,?,?,?)',
                            (chat, uid, name, user.get('username')))
-            db.execute('INSERT OR REPLACE INTO keyboard_updates VALUES (?,?,?)', (chat, mid, time.time_ns()))
+            db.execute('''INSERT OR REPLACE INTO keyboard_updates
+                SELECT chat,message,? FROM deliveries WHERE chat=? AND card=? AND missing<2''',
+                (time.time_ns(), chat, post['id']))
         return voters(db, post, uid)
 
     @app.post('/api/posts/{pid}/bookmark')
@@ -347,10 +349,10 @@ def configure(app, *, telegram=None, database=None):
     @app.get('/api/posts/{pid}/media/{position}')
     async def media(position: int, request: Request, post=Depends(publication)):
         item = db.execute('SELECT * FROM attachments WHERE publication=? AND position=?',
-                          (post['id'], position)).fetchone()
+                          (post['delivery'], position)).fetchone()
         if not item:
             raise HTTPException(404)
-        mid = post['message']
+        mid = post['live_message']
         if not item['file_size'] or item['file_size']>20*MIB:
             # Legacy albums keep reactions on a separate summary message.
             part = db.execute('''SELECT message,part FROM album_parts WHERE chat=? AND source=? AND url=?

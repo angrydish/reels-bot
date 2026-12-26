@@ -91,6 +91,16 @@ class Store:
             CREATE TABLE IF NOT EXISTS videos(chat INTEGER, message INTEGER, PRIMARY KEY(chat,message));
             CREATE TABLE IF NOT EXISTS votes(chat INTEGER, message INTEGER, user INTEGER, reaction INTEGER,
                 PRIMARY KEY(chat,message,user));
+            CREATE TABLE IF NOT EXISTS deliveries(
+                publication INTEGER PRIMARY KEY, chat INTEGER NOT NULL, message INTEGER NOT NULL,
+                card INTEGER NOT NULL, link TEXT, signature TEXT, exact TEXT,
+                checked INTEGER NOT NULL DEFAULT 0, missing INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(chat,message));
+            CREATE INDEX IF NOT EXISTS delivery_card ON deliveries(card,publication);
+            CREATE INDEX IF NOT EXISTS delivery_link ON deliveries(chat,link);
+            CREATE INDEX IF NOT EXISTS delivery_signature ON deliveries(chat,signature);
+            CREATE INDEX IF NOT EXISTS delivery_exact ON deliveries(chat,exact);
+            CREATE INDEX IF NOT EXISTS delivery_check ON deliveries(chat,checked) WHERE missing<2;
             CREATE TABLE IF NOT EXISTS sent(chat INTEGER, source INTEGER, url TEXT,
                 kind TEXT NOT NULL DEFAULT 'video', PRIMARY KEY(chat,source,url));
             CREATE TABLE IF NOT EXISTS media_cache(chat INTEGER, url TEXT, file_id TEXT NOT NULL,
@@ -126,6 +136,12 @@ class Store:
         with self.db:
             self.db.execute('INSERT OR IGNORE INTO videos VALUES (?,?)', (chat, message))
 
+    def vote_target(self, chat, message):
+        row = self.db.execute('''SELECT root.message,d.card FROM deliveries d
+            JOIN deliveries root ON root.publication=d.card AND root.chat=d.chat
+            WHERE d.chat=? AND d.message=?''', (chat, message)).fetchone()
+        return row or (message, None)
+
     def toggle_vote(self, chat, message, user, reaction):
         if reaction not in range(len(REACTIONS)):
             return None
@@ -133,15 +149,24 @@ class Store:
             return None
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
+            clicked = message
+            message, card = self.vote_target(chat, clicked)
             row = self.db.execute('SELECT reaction FROM votes WHERE chat=? AND message=? AND user=?',
                                   (chat, message, user)).fetchone()
             if row and row[0] == reaction:
                 self.db.execute('DELETE FROM votes WHERE chat=? AND message=? AND user=?', (chat, message, user))
             else:
                 self.db.execute('INSERT OR REPLACE INTO votes VALUES (?,?,?,?)', (chat, message, user, reaction))
+            if card is not None:
+                # The clicked message is edited directly by the callback.
+                self.db.execute('''INSERT OR REPLACE INTO keyboard_updates
+                    SELECT chat,message,? FROM deliveries
+                    WHERE chat=? AND card=? AND missing<2 AND message<>?''',
+                    (time.time_ns(), chat, card, clicked))
         return self.counts(chat, message)
 
     def counts(self, chat, message):
+        message, _ = self.vote_target(chat, message)
         counts = [0] * len(REACTIONS)
         for reaction, count in self.db.execute('SELECT reaction,COUNT(*) FROM votes WHERE chat=? AND message=? GROUP BY reaction', (chat, message)):
             counts[reaction] = count

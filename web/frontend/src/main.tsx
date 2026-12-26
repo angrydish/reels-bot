@@ -276,7 +276,8 @@ function Card({post, active, preload, ready, sound, actions, progress}: {
     </aside>
     <section>
       <strong><b>{post.author[0]}</b>{post.author}<small>· {post.chat.name}</small></strong>
-      <p>{post.title}</p>
+      <p>{post.title}{(post.shares ?? 0)>1 && ` · Отправок: ${post.shares}`}</p>
+      {!!post.others?.length && <small className="shared">Ещё делились: {post.others.join(', ')}</small>}
       {post.link ? <a href={post.link}>К публикации ↗</a> : <small><Music2 size={14}/> Ночной маршрут · Видик</small>}
     </section>
     {src && !file?.large && <footer>

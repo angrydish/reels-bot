@@ -11,6 +11,7 @@ async function check(browser) {
   const chat = {id:'-101', name:'Друзья'}
   const posts = [1,-1,-2].map((id,i) => ({
     id, chat, author:'Саша', title:'instagram', link:'https://example.com',
+    shares:i ? 1 : 3, others:i ? [] : ['Нина'],
     votes:[0,0,0,0], vote:-1, saved:false,
     files:[{src:`/ride.mp4?clip=${i}`, kind:'video'}],
   }))
@@ -77,6 +78,8 @@ async function check(browser) {
   assert(await third.evaluate(el=>el.paused && el.currentTime===0))
   assert(await current.evaluate(el=>!el.muted && !el.paused))
   const first = page.locator('article').first()
+  await first.getByText('Отправок: 3').waitFor()
+  await first.getByText('Ещё делились: Нина').waitFor()
   await first.getByLabel('Громкость').fill('37')
   assert.equal(await current.evaluate(el=>el.volume),.37)
   await first.getByLabel('Выключить звук').tap()

@@ -61,6 +61,7 @@ aside [aria-pressed=true], nav [aria-pressed=true] { color: var(--accent); }
 .dots .current { background: white; width: 16px; }
 section { bottom: 40px; left: 14px; right: 60px; text-shadow: 0 1px 5px #000; pointer-events: none; }
 section p { margin: 4px 0; }
+.shared { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 4px; }
 section b { width: 26px; height: 26px; }
 strong { gap: 9px; font-size: 17px; }
 b { display: grid; place-items: center; border-radius: 50%; width: 32px; height: 32px; color: #242328; background: var(--accent); text-shadow: none; }

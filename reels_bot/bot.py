@@ -716,6 +716,26 @@ class ReelsBot:
                 LOG.warning('Could not synchronize reaction keyboard')
                 await asyncio.sleep(5)
 
+    async def check_deliveries(self, bot, chat):
+        ids = self.publications.due(chat)
+        if not ids:
+            return
+        results = await self.uploader.check_messages(chat, ids)
+        if any(results.values()):
+            member = await bot.get_chat_member(chat, bot.id)
+            if member.status not in ('administrator', 'creator', 'member'):
+                return
+        self.publications.record_checks(chat, results)
+
+    async def delivery_worker(self, bot):
+        while True:
+            for chat in self.publications.chats:
+                await asyncio.sleep(30)
+                try:
+                    await asyncio.wait_for(self.check_deliveries(bot, chat), timeout=25)
+                except Exception as exc:
+                    LOG.warning('Could not check Vidik deliveries: %s', type(exc).__name__)
+
     async def initialize(self, app):
         await app.bot.set_my_commands([BotCommand('start', 'Как пользоваться'),
                                        BotCommand('status', 'Состояние бота'),
@@ -725,6 +745,8 @@ class ReelsBot:
         self.workers = [asyncio.create_task(self.worker(app))]
         if self.publications.chats:
             self.workers.append(asyncio.create_task(self.keyboard_worker(app.bot)))
+            if self.uploader and os.getenv('VIDIK_ENABLED') == 'true':
+                self.workers.append(asyncio.create_task(self.delivery_worker(app.bot)))
         if self.bridge:
             self.bridge.pump()
             self.bridge_task = asyncio.create_task(self.bridge.run())

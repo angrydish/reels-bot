@@ -419,6 +419,13 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.send_video.call_args.kwargs['video'], 'video-id')
         self.assertEqual(self.store.db.execute('SELECT author_id,message FROM publications ORDER BY id').fetchall(),
                          [(42, 99), (42, 101)])
+        self.assertEqual(self.bot.send_video.await_count, 2)
+        self.assertEqual(self.store.db.execute('SELECT live_message FROM cards').fetchall(), [(99,)])
+        self.store.toggle_vote(-100, 101, 42, 0)
+        await self.service.sync_keyboard(self.bot)
+        edit = self.bot.edit_message_reply_markup.call_args.kwargs
+        self.assertEqual(edit['message_id'], 99)
+        self.assertEqual(edit['reply_markup'].inline_keyboard[0][0].text, '🔥 1')
 
     async def test_new_web_vote_during_keyboard_edit_stays_queued(self):
         service = ReelsBot(self.store, vidik_chats=[-100])
