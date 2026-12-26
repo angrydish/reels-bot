@@ -21,6 +21,8 @@ MAX_BYTES = MAX_MEDIA_BYTES
 MAX_PHOTO_BYTES = 10_000_000
 MAX_AUDIO_BYTES = 8_000_000
 MAX_RENDER_BYTES = 16_000_000
+MAX_RENDER_JPEG_PIXELS = 13_000_000
+MAX_RENDER_PNG_PIXELS = 8_000_000
 RENDER_TIMEOUT = 15
 MAX_ALBUM_ITEMS = 20
 MAX_ALBUM_BYTES = 48_000_000
@@ -478,12 +480,15 @@ async def render_files(photo, audio, metadata):
         duration = min(30.0, duration)
     except (OSError, ValueError, TypeError, KeyError):
         raise DownloadError(failure_message('Instagram', 'RENDER_FAILED')) from None
+    # max_pixels checks the original dimensions, before scale. Allow typical
+    # 12 MP JPEGs; PNG can need far more memory per pixel (16-bit RGBA).
+    pixel_limit = MAX_RENDER_JPEG_PIXELS if Path(photo).suffix == '.jpg' else MAX_RENDER_PNG_PIXELS
     # Decode and resize once. Clone only the small, converted frame; -shortest
     # and -t still stop the output at the end of the selected audio segment.
     args = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
             '-max_alloc', '67108864', '-filter_threads', '1', '-filter_complex_threads', '1',
             '-protocol_whitelist', 'file,pipe', '-f', 'image2', '-pattern_type', 'none', '-framerate', '12',
-            '-threads', '1', '-max_pixels', '8000000', '-i', str(photo),
+            '-threads', '1', '-max_pixels', str(pixel_limit), '-i', str(photo),
             '-protocol_whitelist', 'file,pipe', '-ss', str(start), '-threads', '1', '-i', str(audio),
             '-map', '0:v:0', '-map', '1:a:0', '-vf',
             'scale=480:480:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,'
@@ -494,11 +499,25 @@ async def render_files(photo, audio, metadata):
     if shutil.which('nice'):
         args = ['nice', '-n', '10', *args]
     started = time.monotonic()
+    stage, code = 'encode', None
     try:
         code = await run_process(args, directory / 'render.log', RENDER_TIMEOUT, 'FFmpeg',
                                  timeout_error=RenderTimeout)
-        if code or not output.exists() or not 0 < output.stat().st_size <= MAX_RENDER_BYTES:
+        if code:
+            # Never log raw FFmpeg diagnostics, filenames or embedded metadata.
+            size = re.search(r'Picture size (\d{1,6})x(\d{1,6}) exceeds specified max pixel count '
+                             + str(pixel_limit) + r'\b',
+                             read_tail(directory / 'render.log'))
+            if size:
+                width, height = map(int, size.groups())
+                LOG.warning('Music render failed: reason=photo_pixels width=%d height=%d limit=%d',
+                            width, height, pixel_limit)
+                raise DownloadError(f'Разрешение фото {width}×{height} слишком велико для видео. '
+                                    f'Лимит — {pixel_limit // 1_000_000} Мп. Фото остаётся в чате.')
             raise ValueError
+        if not output.exists() or not 0 < output.stat().st_size <= MAX_RENDER_BYTES:
+            raise ValueError
+        stage, code = 'probe', None
         probe = directory / 'probe.json'
         with probe.open('wb') as stdout:
             code = await run_process(['ffprobe', '-v', 'error', '-show_entries',
@@ -516,7 +535,8 @@ async def render_files(photo, audio, metadata):
                     time.monotonic() - started, duration)
         raise
     except (OSError, ValueError, KeyError, TypeError):
-        LOG.warning('Music render failed: reason=render_failed')
+        LOG.warning('Music render failed: reason=render_failed stage=%s exit=%s elapsed=%.2fs',
+                    stage, code, time.monotonic() - started)
         raise DownloadError(failure_message('Instagram', 'RENDER_FAILED')) from None
     LOG.info('Music render complete: elapsed=%.2fs duration=%.2fs',
              time.monotonic() - started, float(data['format']['duration']))
