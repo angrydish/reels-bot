@@ -260,6 +260,41 @@ class RealRenderTests(unittest.IsolatedAsyncioTestCase):
             video = await render_files(directory / 'photo.jpg', directory / 'audio.m4a', directory / 'music.json')
             self.assertGreater(video.stat().st_size, 0)
 
+    async def test_large_jpeg_is_scaled_but_pixel_limits_still_apply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audio, metadata = root / 'audio.wav', root / 'music.json'
+            with wave.open(str(audio), 'wb') as wav:
+                wav.setparams((1, 2, 22050, 0, 'NONE', ''))
+                wav.writeframes(bytes(22050 * 2 * 20))
+            metadata.write_text('{"start":0,"duration":20}')
+
+            def jpeg(size):
+                path = root / f'{size}.jpg'
+                subprocess.run(['ffmpeg', '-v', 'error', '-filter_threads', '1', '-f', 'lavfi',
+                                '-i', f'color=s={size}', '-frames:v', '1', '-threads', '1', str(path)],
+                               check=True)
+                return path
+
+            video = await render_files(jpeg('4112x2084'), audio, metadata)
+            data = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-show_streams',
+                                                      '-of', 'json', str(video)]))
+            streams = {s['codec_name']: s for s in data['streams']}
+            self.assertEqual(int(streams['h264']['nb_frames']), 240)
+            self.assertEqual(streams['h264']['width'], 480)
+            self.assertAlmostEqual(streams['h264']['height'], 480 * 2084 / 4112, delta=2)
+            self.assertAlmostEqual(float(streams['aac']['duration']), 20, delta=0.1)
+
+            png_photo = root / 'private.png'
+            png_photo.write_bytes(png(4112, 2084))
+            for photo, limit in ((jpeg('4200x3200'), 13), (png_photo, 8)):
+                with self.subTest(limit=limit), self.assertLogs('reels_bot.download', 'WARNING') as logs:
+                    with self.assertRaisesRegex(DownloadError, f'{limit} Мп'):
+                        await render_files(photo, audio, metadata)
+                    self.assertTrue(photo.exists())
+                    self.assertIn('reason=photo_pixels', logs.output[0])
+                    self.assertNotIn(photo.name, logs.output[0])
+
     async def test_real_30_second_mp4_has_both_streams_and_small_dimensions(self):
         with tempfile.TemporaryDirectory() as tmp:
             photo, audio, metadata = [Path(tmp) / name for name in ('photo.png', 'audio.bin', 'music.json')]
