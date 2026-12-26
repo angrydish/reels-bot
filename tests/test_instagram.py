@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -156,6 +157,45 @@ class PhotoTests(unittest.TestCase):
         self.assertEqual((self.directory / 'item-00.mp4').read_bytes(), b'test mp4')
         self.assertEqual((self.directory / 'item-01.jpg').read_bytes(), JPEG)
         self.assertTrue((self.directory / 'album.json').exists())
+
+    def test_video_size_known_only_from_http_is_not_a_silent_success(self):
+        from yt_dlp import YoutubeDL
+
+        response = io.BytesIO()
+        response.headers = {'Content-Length': '53480000'}
+        info = {'id': 'demo', 'title': 'Video', 'formats': [
+            {'url': 'https://scontent.cdninstagram.com/video.mp4', 'ext': 'mp4'}]}
+        log = io.StringIO()
+        with patch('sys.argv', ['instagram', URL, str(self.directory)]), \
+             patch('yt_dlp.extractor.instagram.InstagramIE._real_initialize'), \
+             patch('yt_dlp.extractor.instagram.InstagramIE._real_extract', return_value=info), \
+             patch.object(YoutubeDL, 'urlopen', return_value=response), redirect_stderr(log):
+            self.assertEqual(main(), 1)
+        self.assertIn('DOWNLOAD_TOO_LARGE', log.getvalue())
+        self.assertTrue(response.closed)
+        self.assertFalse((self.directory / 'video.mp4').exists())
+
+    def test_large_format_available_only_for_single_video(self):
+        from yt_dlp import YoutubeDL
+        sizes = []
+
+        def capture(ydl, filename, info, *args, **kwargs):
+            sizes.append((info['filesize'], ydl.params['max_filesize']))
+            Path(filename).write_bytes(b'mp4')
+            return True, True
+
+        for album in (False, True):
+            info = {'id': 'demo', 'title': 'Video', 'formats': [
+                {'url': f'https://scontent.cdninstagram.com/{size}.mp4', 'ext': 'mp4',
+                 'filesize': size, 'height': height} for size, height in ((1000, 360), (53480000, 720))]}
+            if album:
+                info = {'_type': 'playlist', 'entries': [info, dict(info, id='second')]}
+            with tempfile.TemporaryDirectory() as tmp, patch('sys.argv', ['instagram', URL, tmp, '--large-video']), \
+                 patch('yt_dlp.extractor.instagram.InstagramIE._real_initialize'), \
+                 patch('yt_dlp.extractor.instagram.InstagramIE._real_extract', return_value=info), \
+                 patch.object(YoutubeDL, 'dl', capture):
+                self.assertEqual(main(), 0)
+        self.assertEqual(sizes, [(53480000, 200000000), (1000, 48000000), (1000, 48000000)])
 
 
 class DiagnosticTests(unittest.TestCase):

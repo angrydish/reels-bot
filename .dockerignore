@@ -19,5 +19,6 @@ tools
 dist
 web
 !web/backend/disk.py
+!web/backend/mtclient.py
 media-cache
 caddy

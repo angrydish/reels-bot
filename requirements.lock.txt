@@ -10,12 +10,17 @@ httpcore==1.0.9
 httpx==0.28.1
 idna==3.20
 mutagen==1.48.1
+pyaes==1.6.1
 pycparser==3.12
 pycryptodomex==3.24.1
+pymediainfo-pyrofork==6.0.2
+pyrofork==2.3.69
+PySocks==1.7.1
 python-dotenv==1.2.4
 python-telegram-bot==22.8
 requests==2.34.2
 socksio==1.0.0
+tgcrypto-pyrofork==1.2.8
 typing_extensions==4.16.0
 urllib3==2.8.0
 websockets==17.4

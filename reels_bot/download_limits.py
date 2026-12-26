@@ -4,6 +4,9 @@ from contextlib import contextmanager
 
 CHUNK_BYTES = 64 * 1024
 MAX_MEDIA_BYTES = 48_000_000
+MAX_LARGE_VIDEO_BYTES = 200_000_000
+LARGE_TRANSFER_BYTES = 216 * 1024**2
+LARGE_WORKSPACE_BYTES = 224 * 1024**2
 MAX_TRANSFER_BYTES = 64 * 1024**2
 MAX_METADATA_BYTES = 8 * 1024**2
 MAX_REQUESTS = 256
@@ -27,6 +30,7 @@ class TransferBudget:
         self.bytes = 0
         self.requests = 0
         self.failure = None
+        self.check_length = False
 
     def fail(self, code):
         self.failure = self.failure or code
@@ -142,7 +146,14 @@ def limited_ytdlp(options, *, auto_init=True, budget=None):
 
         def bounded_open(request):
             budget.begin_request()
-            return BoundedResponse(original(request), budget)
+            response = original(request)
+            # yt-dlp silently skips an oversized HTTP download in quiet mode.
+            if budget.check_length:
+                length = response.headers.get('Content-Length', '')
+                if length.isdecimal() and int(length) > budget.file_limit:
+                    response.close()
+                    budget.fail('DOWNLOAD_TOO_LARGE')
+            return BoundedResponse(response, budget)
 
         ydl.urlopen = bounded_open
         try:
@@ -153,12 +164,13 @@ def limited_ytdlp(options, *, auto_init=True, budget=None):
             budget.check()
 
 
-def limit_worker_files():
+def limit_worker_files(*, large_video=False):
     if os.name != 'posix':
         return
     import resource
 
     _, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
-    ceiling = MAX_MEDIA_BYTES if hard == resource.RLIM_INFINITY else min(MAX_MEDIA_BYTES, hard)
+    limit = MAX_LARGE_VIDEO_BYTES if large_video else MAX_MEDIA_BYTES
+    ceiling = limit if hard == resource.RLIM_INFINITY else min(limit, hard)
     resource.setrlimit(resource.RLIMIT_FSIZE, (ceiling, ceiling))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))

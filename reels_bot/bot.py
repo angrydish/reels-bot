@@ -12,20 +12,23 @@ from tempfile import TemporaryDirectory
 from dotenv import load_dotenv
 from telegram import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputFile,
                       InputMediaPhoto, InputMediaVideo, ReplyParameters)
-from telegram.error import BadRequest, EndPointNotFound, TelegramError
+from telegram.error import BadRequest, EndPointNotFound, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (AIORateLimiter, Application, CallbackQueryHandler,
                           CommandHandler, MessageHandler, filters)
 from telegram.request import HTTPXRequest
 
 from reels_bot.core import REACTIONS, Store, extract_urls, only_links
-from reels_bot.downloader import (MAX_ALBUM_ITEMS, DownloadError, download, photo_has_music,
+from reels_bot.downloader import (MAX_ALBUM_ITEMS, MAX_BYTES, DownloadError, download, photo_has_music,
                                   read_album, render_files, render_music)
 from reels_bot.healthcheck import HealthMarker
+from reels_bot.mtupload import MTUpload
 from reels_bot.publications import Publications, attachment, rich_files
 from reels_bot.vk_bridge import VKBridge, VKConfig, VKJob
 from web.backend.disk import seed_video
 
 LOG = logging.getLogger('reels_bot')
+UNCONFIRMED = ('Telegram не подтвердил отправку видео. Проверь чат перед повтором. '
+               'Исходное сообщение не удалено.')
 HELP = ('Кидай ссылку на Instagram, kkinstagram.com, YouTube Shorts или TikTok — пришлю видео сюда.\n'
         'Фото с музыкой автоматически соберу в видео до 30 секунд. Без музыки пришлю фото.\n'
         'Карусели Instagram и TikTok пришлю одним сообщением со слайдами, музыкой и реакциями.\n'
@@ -128,6 +131,7 @@ class ReelsBot:
         self.reaction_lock = asyncio.Lock()
         self.bridge = None
         self.bridge_task = None
+        self.uploader = None
 
     def poll_succeeded(self):
         if self.health:
@@ -281,10 +285,13 @@ class ReelsBot:
                   message.from_user.full_name if message.from_user else 'Участник')[:100]
         for url in job.urls:
             previous_kind = self.store.sent_kind(chat, message.message_id, url)
+            if previous_kind == 'unconfirmed':
+                raise DownloadError(UNCONFIRMED)
             if previous_kind:
                 has_photo |= previous_kind in ('photo', 'album', 'rich', 'music')
                 continue
             cached = self.store.cached_media(chat, url)
+            large_video = self.uploader is not None and url.startswith('https://www.instagram.com/')
             if cached and cached[1] == 'album':
                 data = album_cache(cached[0])
                 if data:
@@ -310,7 +317,10 @@ class ReelsBot:
             if cached:
                 file_id, kind = cached
                 try:
-                    sent = await self.send_media(bot, message, file_id, kind, author, music=music)
+                    if large_video and kind == 'video':
+                        sent = await self.send_staged(bot, message, url, author, file_id)
+                    else:
+                        sent = await self.send_media(bot, message, file_id, kind, author, music=music)
                 except BadRequest as exc:
                     if not any(term in str(exc).lower() for term in
                                ('file identifier', 'file_id', 'file reference')):
@@ -318,7 +328,10 @@ class ReelsBot:
                     self.store.forget_cached_media(chat, url)
             if sent is None:
                 with TemporaryDirectory(prefix='reels-') as tmp:
-                    media = await download(url, tmp, self.cookies)
+                    if large_video:
+                        media = await download(url, tmp, self.cookies, large_video=True)
+                    else:
+                        media = await download(url, tmp, self.cookies)
                     if media.name == 'album.json':
                         await self.send_album(bot, message, url, author, manifest=media)
                         self.store.mark_sent(chat, message.message_id, url, 'album')
@@ -329,10 +342,14 @@ class ReelsBot:
                     if music and await self.auto_music(bot, message, url, author, media):
                         has_photo = True
                         continue
-                    with media.open('rb') as stream:
-                        # Passing a plain file handle makes PTB read the entire file into RAM.
-                        upload = InputFile(stream, filename=media.name, read_file_handle=False)
-                        sent = await self.send_media(bot, message, upload, kind, author, music=music)
+                    if large_video and kind == 'video' and media.stat().st_size > MAX_BYTES:
+                        staged = await self.uploader.upload(media)
+                        sent = await self.send_staged(bot, message, url, author, staged)
+                    else:
+                        with media.open('rb') as stream:
+                            # Passing a plain file handle makes PTB read the entire file into RAM.
+                            upload = InputFile(stream, filename=media.name, read_file_handle=False)
+                            sent = await self.send_media(bot, message, upload, kind, author, music=music)
                     if kind == 'video':
                         await self.cache_upload(chat, attachment(sent, kind), media)
                 if kind == 'photo':
@@ -356,6 +373,23 @@ class ReelsBot:
                 await message.delete()
             except TelegramError:
                 await message.reply_text('Видео отправлено, но удалить ссылку не получилось. Проверь право бота на удаление сообщений.')
+
+    async def send_staged(self, bot, message, url, author, file_id):
+        key = message.chat_id, message.message_id, url
+        # A timeout or restart during the only chat send must not cause another
+        # send (or source deletion) on replay of the same update.
+        self.store.mark_sent(*key, 'unconfirmed')
+        try:
+            sent = await self.send_media(bot, message, file_id, 'video', author)
+        except (BadRequest, Forbidden, RetryAfter):
+            self.store.clear_unconfirmed(*key)
+            raise
+        except TelegramError:
+            raise DownloadError(UNCONFIRMED) from None
+        if not getattr(sent, 'message_id', None) or not getattr(getattr(sent, 'video', None), 'file_id', None):
+            raise DownloadError(UNCONFIRMED)
+        self.store.mark_sent(*key, 'video')
+        return sent
 
     async def cache_upload(self, chat, item, path):
         if (item['kind'] == 'video' and chat in self.publications.chats
@@ -515,7 +549,8 @@ class ReelsBot:
 
     async def send_media(self, bot, message, media, kind, author, music=False, music_video=False):
         options = dict(chat_id=message.chat_id, caption=f'Принёс: {author}',
-                       reply_markup=keyboard(music=music), message_thread_id=message.message_thread_id,
+                       reply_markup=keyboard(music=music),
+                       message_thread_id=message.message_thread_id if getattr(message, 'is_topic_message', False) else None,
                        read_timeout=90, write_timeout=90)
         if kind == 'photo':
             options['caption'] += '\nФото без музыки. Оригинал — по исходной ссылке.'
@@ -706,6 +741,8 @@ class ReelsBot:
             worker.cancel()
         await asyncio.gather(*self.workers, return_exceptions=True)
         self.store.close()
+        if self.uploader:
+            await self.uploader.close()
 
 
 async def on_error(update, context):
@@ -733,6 +770,7 @@ def main():
     except ValueError:
         raise SystemExit('VIDIK_CHAT_IDS: укажи только ID разрешённых групп через запятую.') from None
     service = ReelsBot(Store(os.getenv('DATABASE_PATH', 'data/bot.sqlite3')), allowed, cookies, health, vidik)
+    service.uploader = MTUpload.configured(token)
     try:
         vk_config = VKConfig.from_env()
     except ValueError as exc:

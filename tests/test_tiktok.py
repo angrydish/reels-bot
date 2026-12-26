@@ -300,7 +300,7 @@ class TikTokHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Store(Path(self.tmp.name) / 'bot.db')
         self.service = ReelsBot(self.store, allowed_chats=[-100])
-        self.message = SimpleNamespace(chat_id=-100, message_id=7, message_thread_id=5, text=SHORT,
+        self.message = SimpleNamespace(chat_id=-100, message_id=7, message_thread_id=5, is_topic_message=True, text=SHORT,
             caption=None, entities=(), caption_entities=(), from_user=SimpleNamespace(full_name='Никита'),
             sender_chat=None, delete=AsyncMock(), reply_text=AsyncMock())
         self.update = SimpleNamespace(message=self.message, effective_chat=SimpleNamespace(id=-100))
