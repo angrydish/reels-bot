@@ -1,4 +1,8 @@
+import hashlib
+import os
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -6,6 +10,7 @@ from reels_bot.bot import ReelsBot
 from reels_bot.core import Store
 from reels_bot.mtupload import MTUpload
 from reels_bot.publications import Publications
+from web.backend.disk import Disk, seed_video
 
 
 class Cards(unittest.TestCase):
@@ -77,6 +82,54 @@ class Cards(unittest.TestCase):
             self.store.toggle_vote(-101, mid, mid, 0)
         self.assertEqual(self.db.execute('SELECT id FROM cards').fetchall(), [(1,)])
         self.assertEqual(self.store.counts(-101, 2), [3,0,0,0])
+
+
+class VideoHashes(unittest.IsolatedAsyncioTestCase):
+    def test_hash_and_cache_in_one_read_even_if_cache_unavailable(self):
+        data = b'x' * 140000
+        expected = hashlib.sha256(data).digest()
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, VIDIK_CACHE_DIR=root, VIDIK_CACHE_MB='1'):
+            path = Path(root) / 'upload.mp4'
+            path.write_bytes(data)
+            with patch('web.backend.disk.shutil.disk_usage', return_value=SimpleNamespace(free=512*1024**2)):
+                self.assertEqual(seed_video('f', len(data), path, digest=True), expected)
+            self.assertEqual(Disk.configured().path('f').read_bytes(), data)
+            self.assertEqual(seed_video('f', len(data), path, digest=True), expected)
+            self.assertIsNone(seed_video('bad', len(data)+1, path, digest=True))
+            self.assertIsNone(seed_video('gone', 5, Path(root)/'missing', digest=True))
+
+    async def test_index_only_complete_cached_single_videos_preserving_lru_and_state(self):
+        store = Store(':memory:')
+        self.addCleanup(store.close)
+        service = ReelsBot(store, vidik_chats=[-101])
+        db = store.db
+        msg = SimpleNamespace(chat_id=-101, sender_chat=True, message_id=1)
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, VIDIK_CACHE_DIR=root, VIDIK_CACHE_MB='1'):
+            disk = Disk.configured()
+            for mid in range(1, 6):
+                fid = f'old-{mid}'
+                files = [dict(kind='video', file_id=fid, file_size=5)]
+                if mid == 3:
+                    files.append(dict(kind='photo', file_id='cover'))
+                service.publications.save(msg, mid, f'https://instagram.com/p/Post{mid}/', 'Группа', files)
+                path = disk.path(fid)
+                if mid == 4:
+                    path = path.with_suffix('.part')
+                path.write_bytes(b'video' if mid != 5 else b'cut')
+                os.utime(path, (1,1))
+            with db:
+                db.execute('INSERT INTO votes VALUES (-101,2,42,3)')
+                db.execute('INSERT INTO bookmarks VALUES (42,2)')
+                db.execute('INSERT INTO playback VALUES (42,2,123,123,0)')
+            await service.index_cached_videos()
+            self.assertEqual(db.execute('SELECT id FROM cards ORDER BY id').fetchall(), [(1,), (3,), (4,), (5,)])
+            self.assertEqual(db.execute('SELECT count(*) FROM video_hashes').fetchone(), (2,))
+            self.assertEqual(db.execute('SELECT * FROM bookmarks').fetchall(), [(42,1)])
+            self.assertEqual(db.execute('SELECT publication,watched FROM playback').fetchall(), [(1,123)])
+            self.assertEqual(store.counts(-101, 1), [0,0,0,1])
+            self.assertEqual(disk.path('old-1').stat().st_mtime, 1)
+            self.assertEqual([row[3] for batch in service.publications.unhashed_videos() for row in batch],
+                             ['old-4', 'old-5'])
 
 
 class Deletions(unittest.IsolatedAsyncioTestCase):

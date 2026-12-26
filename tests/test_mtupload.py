@@ -117,6 +117,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.toggle_vote(-123, 98, 3, 0), [1, 0, 0, 0])
         self.assertEqual(self.store.sent_kind(-123, 7, URL), 'video')
         self.assertEqual(self.store.cached_media(-123, URL), ('confirmed', 'video'))
+        self.assertEqual(self.store.db.execute('SELECT length(sha256) FROM video_hashes').fetchall(), [(32,)])
         self.assertEqual(self.store.db.execute('''SELECT topic,message,file_id,file_size FROM publications
             JOIN attachments ON publication=publications.id''').fetchone(), (5, 98, 'confirmed', self.size))
         self.message.delete.assert_awaited_once()
