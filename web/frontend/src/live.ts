@@ -8,6 +8,7 @@ export type Post = {
   id: number, chat: Chat, author: string, title: string, votes: number[],
   src: string, slides: string[], poster: string, link?: string, files?: FileInfo[],
   vote?: number, saved?: boolean, authorId?: number, watched?: boolean
+  shares?: number, others?: string[]
 }
 type Page = {posts: Post[], chats: Chat[], more: boolean, unseen:number, cursor:string}
 type Leaders = [string, number][]
