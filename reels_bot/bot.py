@@ -2,8 +2,10 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import sqlite3
+import time
 from dataclasses import dataclass
 from contextlib import ExitStack
 from pathlib import Path
@@ -18,7 +20,7 @@ from telegram.ext import (AIORateLimiter, Application, CallbackQueryHandler,
 from telegram.request import HTTPXRequest
 
 from reels_bot.core import REACTIONS, Store, extract_urls, only_links
-from reels_bot.downloader import (MAX_ALBUM_ITEMS, MAX_BYTES, DownloadError, download, photo_has_music,
+from reels_bot.downloader import (MAX_ALBUM_ITEMS, MAX_BYTES, DownloadError, RenderTimeout, download, photo_has_music,
                                   read_album, render_files, render_music)
 from reels_bot.healthcheck import HealthMarker
 from reels_bot.mtupload import MTUpload
@@ -27,6 +29,7 @@ from reels_bot.vk_bridge import VKBridge, VKConfig, VKJob
 from web.backend.disk import Disk, seed_video
 
 LOG = logging.getLogger('reels_bot')
+RENDER_RETRY_DELAY = 60
 UNCONFIRMED = ('Telegram не подтвердил отправку видео. Проверь чат перед повтором. '
                'Исходное сообщение не удалено.')
 HELP = ('Кидай ссылку на Instagram, kkinstagram.com, YouTube Shorts или TikTok — пришлю видео сюда.\n'
@@ -127,6 +130,7 @@ class ReelsBot:
         self.queue = asyncio.Queue(maxsize=5)
         self.pending = set()
         self.active = set()
+        self.render_retry_at = {}
         self.workers = []
         self.reaction_lock = asyncio.Lock()
         self.bridge = None
@@ -565,6 +569,12 @@ class ReelsBot:
             options['reply_parameters'] = ReplyParameters(message.message_id, allow_sending_without_reply=True)
         return await bot.send_video(video=media, supports_streaming=True, **options)
 
+    def render_delay(self, chat, url):
+        wait = self.render_retry_at.get((chat, url), 0) - time.monotonic()
+        if wait > 0:
+            return f'Сборка видео заняла слишком много времени. Повтори через {math.ceil(wait)} с.'
+        return None
+
     async def make_music(self, update, context):
         query = update.callback_query
         if not query or not query.message or not self.allowed(update):
@@ -578,6 +588,9 @@ class ReelsBot:
             return
         if action[2] is not None:
             await query.answer('Видео уже отправлено в чат.')
+            return
+        if delay := self.render_delay(message.chat_id, action[0]):
+            await query.answer(delay, show_alert=True)
             return
         job = MusicJob(message, action[0], action[1])
         if job.key in self.pending:
@@ -631,11 +644,20 @@ class ReelsBot:
                     raise
                 self.store.forget_cached_media(chat, cache_key)
         if sent is None:
+            # Also check automatic attempts and jobs queued before the timeout.
+            if delay := self.render_delay(chat, url):
+                raise DownloadError(delay)
             with TemporaryDirectory(prefix='reels-music-') as tmp:
-                if photo and (photo.parent / 'audio.bin').is_file():
-                    video = await render_files(photo, photo.parent / 'audio.bin', photo.parent / 'music.json')
-                else:
-                    video = await render_music(url, tmp, self.cookies)
+                try:
+                    if photo and (photo.parent / 'audio.bin').is_file():
+                        video = await render_files(photo, photo.parent / 'audio.bin', photo.parent / 'music.json')
+                    else:
+                        video = await render_music(url, tmp, self.cookies)
+                except RenderTimeout:
+                    now = time.monotonic()
+                    self.render_retry_at = {k: t for k, t in self.render_retry_at.items() if t > now}
+                    self.render_retry_at[chat, url] = now + RENDER_RETRY_DELAY
+                    raise DownloadError(self.render_delay(chat, url)) from None
                 with video.open('rb') as stream:
                     upload = InputFile(stream, filename='photo-music.mp4', read_file_handle=False)
                     sent = await self.send_media(bot, message, upload, 'video', author, music_video=True)

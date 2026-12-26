@@ -9,6 +9,7 @@ import shutil
 import signal
 import stat
 import sys
+import time
 from pathlib import Path
 
 from reels_bot.core import normalize_url
@@ -20,6 +21,7 @@ MAX_BYTES = MAX_MEDIA_BYTES
 MAX_PHOTO_BYTES = 10_000_000
 MAX_AUDIO_BYTES = 8_000_000
 MAX_RENDER_BYTES = 16_000_000
+RENDER_TIMEOUT = 15
 MAX_ALBUM_ITEMS = 20
 MAX_ALBUM_BYTES = 48_000_000
 # Prefer a ready-made MP4; if necessary, merge streams without re-encoding.
@@ -33,6 +35,10 @@ LOG = logging.getLogger('reels_bot.download')
 
 class DownloadError(Exception):
     pass
+
+
+class RenderTimeout(DownloadError):
+    """Only the still-image encoder timed out, not extraction or transfer."""
 
 
 def failure_reason(detail):
@@ -197,7 +203,8 @@ def check_workspace(directory, *, large_video=False):
                     raise DownloadLimitExceeded('WORKSPACE_LIMIT')
 
 
-async def run_process(args, diagnostics, timeout, source, stdout=asyncio.subprocess.DEVNULL, *, large_video=False):
+async def run_process(args, diagnostics, timeout, source, stdout=asyncio.subprocess.DEVNULL, *,
+                      large_video=False, timeout_error=DownloadError):
     env = os.environ.copy()
     env.setdefault('NODE_OPTIONS', '--max-old-space-size=128')
     env.setdefault('MALLOC_ARENA_MAX', '2')
@@ -269,7 +276,7 @@ async def run_process(args, diagnostics, timeout, source, stdout=asyncio.subproc
             raise
         if isinstance(exc, DownloadLimitExceeded):
             raise DownloadError(failure_message(source, str(exc))) from None
-        raise DownloadError(f'{source} отвечает слишком долго. Попробуй позже. Исходное сообщение не удалено.') from None
+        raise timeout_error(f'{source} отвечает слишком долго. Попробуй позже. Исходное сообщение не удалено.') from None
     finally:
         terminate_group()  # Reap leftover children even if the main worker has already exited.
         watcher.cancel()
@@ -471,18 +478,25 @@ async def render_files(photo, audio, metadata):
         duration = min(30.0, duration)
     except (OSError, ValueError, TypeError, KeyError):
         raise DownloadError(failure_message('Instagram', 'RENDER_FAILED')) from None
+    # Decode and resize once. Clone only the small, converted frame; -shortest
+    # and -t still stop the output at the end of the selected audio segment.
     args = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
             '-max_alloc', '67108864', '-filter_threads', '1', '-filter_complex_threads', '1',
-            '-protocol_whitelist', 'file,pipe', '-loop', '1', '-framerate', '12',
+            '-protocol_whitelist', 'file,pipe', '-f', 'image2', '-pattern_type', 'none', '-framerate', '12',
             '-threads', '1', '-max_pixels', '8000000', '-i', str(photo),
             '-protocol_whitelist', 'file,pipe', '-ss', str(start), '-threads', '1', '-i', str(audio),
             '-map', '0:v:0', '-map', '1:a:0', '-vf',
-            'scale=480:480:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1',
+            'scale=480:480:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1,'
+            'format=yuv420p,tpad=stop_mode=clone:stop_duration=30',
             '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'stillimage', '-crf', '28',
             '-pix_fmt', 'yuv420p', '-threads', '1', '-c:a', 'aac', '-b:a', '96k',
             '-t', str(duration), '-shortest', '-movflags', '+faststart', '-fs', str(MAX_RENDER_BYTES), str(output)]
+    if shutil.which('nice'):
+        args = ['nice', '-n', '10', *args]
+    started = time.monotonic()
     try:
-        code = await run_process(args, directory / 'render.log', 90, 'FFmpeg')
+        code = await run_process(args, directory / 'render.log', RENDER_TIMEOUT, 'FFmpeg',
+                                 timeout_error=RenderTimeout)
         if code or not output.exists() or not 0 < output.stat().st_size <= MAX_RENDER_BYTES:
             raise ValueError
         probe = directory / 'probe.json'
@@ -497,7 +511,13 @@ async def render_files(photo, audio, metadata):
                 or not any(s['codec_type'] == 'video' and 0 < s['width'] <= 480
                            and 0 < s['height'] <= 480 for s in streams)):
             raise ValueError
+    except RenderTimeout:
+        LOG.warning('Music render failed: reason=timeout elapsed=%.2fs requested=%.2fs',
+                    time.monotonic() - started, duration)
+        raise
     except (OSError, ValueError, KeyError, TypeError):
         LOG.warning('Music render failed: reason=render_failed')
         raise DownloadError(failure_message('Instagram', 'RENDER_FAILED')) from None
+    LOG.info('Music render complete: elapsed=%.2fs duration=%.2fs',
+             time.monotonic() - started, float(data['format']['duration']))
     return output

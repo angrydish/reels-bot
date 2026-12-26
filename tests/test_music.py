@@ -12,7 +12,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from reels_bot.downloader import DownloadError, download, photo_has_music, render_files, render_music
+from reels_bot.downloader import DownloadError, RenderTimeout, download, photo_has_music, render_files, render_music
 from reels_bot.workers.instagram import PhotoError, extract_music, fetch, instagram_extractor, save_audio, save_photo
 
 URL = 'https://www.instagram.com/p/DfIAJ0tCJcF/'
@@ -263,7 +263,7 @@ class RealRenderTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_30_second_mp4_has_both_streams_and_small_dimensions(self):
         with tempfile.TemporaryDirectory() as tmp:
             photo, audio, metadata = [Path(tmp) / name for name in ('photo.png', 'audio.bin', 'music.json')]
-            photo.write_bytes(png())
+            photo.write_bytes(png(2560, 1440, edges=True))
             with wave.open(str(audio), 'wb') as wav:
                 wav.setnchannels(1)
                 wav.setsampwidth(2)
@@ -277,10 +277,34 @@ class RealRenderTests(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(float(data['format']['duration']), 30.2)
             video = next(s for s in data['streams'] if s['codec_type'] == 'video')
             self.assertEqual(video['codec_name'], 'h264')
-            self.assertLessEqual(max(video['width'], video['height']), 480)
+            self.assertEqual((video['width'], video['height']), (480, 270))
+            self.assertEqual(int(video['nb_frames']), 360)
             self.assertEqual(video['r_frame_rate'], '12/1')
-            self.assertTrue(any(s['codec_type'] == 'audio' for s in data['streams']))
+            sound = next(s for s in data['streams'] if s['codec_type'] == 'audio')
+            self.assertEqual(sound['codec_name'], 'aac')
+            self.assertAlmostEqual(float(sound['duration']), 30, delta=0.1)
             self.assertLess(output.stat().st_size, 16_000_000)
+
+    async def test_short_audio_ends_cloned_frames_and_render_timeout_preserves_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            photo, audio, metadata = [Path(tmp) / name for name in ('photo.png', 'audio.bin', 'music.json')]
+            photo.write_bytes(png())
+            with wave.open(str(audio), 'wb') as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(22050)
+                wav.writeframes(b'\0\0' * 22050 * 3)
+            metadata.write_text('{"start": 1, "duration": 30}')
+            with patch('reels_bot.downloader.RENDER_TIMEOUT', 0), \
+                 self.assertLogs('reels_bot.download', level='WARNING') as logs, \
+                 self.assertRaises(RenderTimeout):
+                await render_files(photo, audio, metadata)
+            self.assertIn('reason=timeout', logs.output[0])
+            output = await render_files(photo, audio, metadata)
+            data = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-show_streams',
+                                                      '-of', 'json', str(output)]))
+            for stream in data['streams']:
+                self.assertAlmostEqual(float(stream['duration']), 2, delta=0.2)
 
     async def test_empty_audio_segment_is_not_sent_as_silent_video(self):
         with tempfile.TemporaryDirectory() as tmp:

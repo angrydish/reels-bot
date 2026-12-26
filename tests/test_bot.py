@@ -12,7 +12,7 @@ from telegram.error import BadRequest
 
 from reels_bot.bot import Job, MusicJob, ReelsBot
 from reels_bot.core import Store, extract_urls, normalize_url, only_links
-from reels_bot.downloader import DownloadError, download
+from reels_bot.downloader import DownloadError, RenderTimeout, download
 
 URL = 'https://www.instagram.com/reel/De0os4tOM3t/'
 
@@ -532,6 +532,34 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(job, MusicJob)
         self.assertEqual(job.key, (-100, -100))
         self.assertEqual(self.service.pending, {job.key})
+
+    async def test_render_timeout_blocks_immediate_button_and_queued_retries_for_same_chat_link(self):
+        self.store.cache_media(-100, URL, 'photo-id', 'photo', music=True)
+        with patch('reels_bot.bot.time') as clock, \
+             patch('reels_bot.bot.render_music', side_effect=RenderTimeout('timeout')) as render:
+            clock.monotonic.return_value = 100
+            await self.service.process(Job(self.message, [URL], True), self.bot)
+            self.bot.send_photo.assert_awaited_once()
+            update = self.music_update(register=False)
+            await self.service.make_music(update, None)
+            self.assertTrue(self.service.queue.empty())
+            self.assertIn('60 с', update.callback_query.answer.call_args.args[0])
+            job = MusicJob(update.callback_query.message, URL, 'Никита')
+            with self.assertRaisesRegex(DownloadError, 'через'):
+                await self.service.process_music(job, self.bot)
+            self.message.message_id += 1
+            await self.service.process(Job(self.message, [URL], True), self.bot)
+            render.assert_awaited_once()
+            self.assertEqual(self.bot.send_photo.await_count, 2)
+            self.assertIsNone(self.service.render_delay(-200, URL))
+            self.assertIsNone(self.service.render_delay(-100, URL + 'other'))
+
+            clock.monotonic.return_value = 160
+            render.side_effect = self.fake_music_render
+            await self.service.make_music(update, None)
+            await self.service.process_music(self.service.queue.get_nowait(), self.bot)
+            self.bot.send_video.assert_awaited_once()
+            self.assertEqual(render.await_count, 2)
 
     async def test_music_click_rejects_unknown_or_completed_action(self):
         update = self.music_update(register=False)
