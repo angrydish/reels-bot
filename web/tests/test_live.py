@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import hmac
 import json
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 from urllib.parse import urlencode
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from live import Telegram, configure
@@ -223,6 +224,95 @@ class API(unittest.TestCase):
             'SELECT chat,message FROM keyboard_updates ORDER BY message')], [(-101,1),(-101,4),(-101,5)])
         self.assertEqual(self.store.toggle_vote(-101, 4, 1, 2), [0,1,0,0])
         self.assertEqual(self.client.get('/api/posts/5/media/0').status_code, 404)
+
+    def test_album_prefers_complete_copy_and_uses_actual_origin(self):
+        self.login()
+        for mid in (11,21):
+            msg = SimpleNamespace(chat_id=-101, sender_chat=None, message_id=mid-1,
+                                  from_user=SimpleNamespace(id=mid,full_name=str(mid)))
+            items = [dict(kind='photo',file_id='p',origin=mid+1),
+                     dict(kind='video',file_id='v',file_size=30000000,origin=mid+4)]
+            if mid == 21:
+                items.append(dict(kind='audio',file_id='audio',origin=mid+6))
+            self.archive.save(msg,mid,'https://instagram.com/p/Album/',str(mid),items)
+        card = self.client.get('/api/feed').json()['posts'][0]
+        self.assertEqual((card['author'],len(card['files'])),('11',3))
+        with patch.object(self.tg,'stream',return_value={}) as stream:
+            self.client.get(card['files'][1]['src']).raise_for_status()
+            self.assertEqual(stream.call_args.args[2],(-101,25))
+        self.assertEqual(set(self.archive.due(-101)),{1,3,12,15,22,25,27})
+        for _ in range(2):
+            self.archive.record_checks(-101,{27:True,12:True})
+        card = self.client.get('/api/feed').json()['posts'][0]
+        self.assertEqual((card['author'],card['shares'],len(card['files'])),('21',1,2))
+        self.assertEqual(self.client.get(f"/api/posts/{card['id']}/media/2").status_code,404)
+
+    def test_partial_membership_is_explicit(self):
+        self.login()
+        async def member(chat,uid):
+            if chat==-102:
+                raise HTTPException(502)
+            return True
+        with patch.object(self.tg,'member',member):
+            for endpoint in ('feed','stats'):
+                result = self.client.get('/api/'+endpoint)
+                self.assertTrue(result.json()['partial'])
+                self.assertNotIn('-102',result.text)
+
+    def test_cursor_survives_deleted_bookmark(self):
+        self.login()
+        for mid in range(4,27):
+            self.share(mid,f'https://instagram.com/p/Post{mid}/',str(mid))
+        with self.db:
+            self.db.execute('INSERT INTO bookmarks SELECT 1,id FROM cards WHERE chat=-101')
+            self.db.execute('INSERT INTO playback SELECT 1,id,id,id,0 FROM cards WHERE chat=-101')
+        for mode in ('history','best','new','saved'):
+            url = '/api/feed?sort='+mode
+            first = self.client.get(url).json()
+            if mode=='saved':
+                self.client.post('/api/posts/26/bookmark?saved=false').raise_for_status()
+            second = self.client.get(url+'&cursor='+first['cursor']).json()
+            self.assertEqual(len({p['id'] for p in first['posts']+second['posts']}),25)
+
+    def test_wrong_size_replaced_only_without_readers(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('disk.shutil.disk_usage',return_value=SimpleNamespace(free=500*MIB)):
+            disk=Disk(tmp,100)
+            disk.path('file').write_bytes(b'old')
+            with disk.open('file',3):
+                self.assertFalse(disk.contains('file',4))
+                self.assertIsNone(disk.reserve('file',4))
+            disk.reserve('file',4).write(b'next')
+            self.assertTrue(disk.contains('file',4))
+
+    def test_prefetch_does_not_consume_last_slot(self):
+        async def run():
+            item = dict(kind='video',file_id='file',file_size=8)
+            replies = [await self.tg.stream(item, None, (-101,1), preload=i>0) for i in range(3)]
+            with self.assertRaises(HTTPException) as error:
+                await self.tg.stream(item,None,(-101,1),preload=True)
+            self.assertEqual(error.exception.status_code,503)
+            replies.append(await self.tg.stream(item,None,(-101,1)))
+            seek = asyncio.create_task(self.tg.stream(item,'bytes=3-5',(-101,1)))
+            await asyncio.sleep(0)
+            self.assertFalse(seek.done())
+            self.assertEqual(self.tg.transfers,4)
+            async def send(event):
+                pass
+            await replies.pop(1)({'type':'http','asgi':{'spec_version':'2.4'}},None,send)
+            transfer = await asyncio.wait_for(seek, 1)
+            self.assertEqual(transfer.headers['content-range'],'bytes 3-5/8')
+            replies.append(transfer)
+            for reply in replies:
+                await reply({'type':'http','asgi':{'spec_version':'2.4'}},None,send)
+            self.assertEqual(self.tg.transfers,0)
+        with tempfile.TemporaryDirectory() as tmp:
+            self.tg.disk=Disk(tmp,100)
+            self.tg.disk.path('file').write_bytes(bytes(8))
+            asyncio.run(run())
+
+    def test_bad_preload_fails_at_startup(self):
+        with patch.dict(os.environ, VIDIK_PRELOAD='bad'), self.assertRaisesRegex(RuntimeError,'VIDIK_PRELOAD'):
+            configure(FastAPI(),telegram=self.tg,database=self.db)
 
     def test_last_deleted_copy_hides_all_routes_and_repost_keeps_progress(self):
         self.login()

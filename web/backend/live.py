@@ -81,12 +81,15 @@ class Telegram:
         self.client = httpx.AsyncClient(base_url='https://api.telegram.org', timeout=12,
                                         limits=httpx.Limits(max_connections=12), trust_env=False)
         self.slots = asyncio.Semaphore(4)
+        self.transfers = 0
         self.disk = Disk.configured()
         if os.getenv('VIDIK_CACHE_DIR'):
             self.disk.reserve()
         self.mt = None
         api_id, api_hash = os.getenv('VIDIK_API_ID'), os.getenv('VIDIK_API_HASH')
-        if api_id and api_hash:
+        if api_id or api_hash:
+            if not (re.fullmatch('[1-9][0-9]{0,9}', api_id or '') and re.fullmatch('[a-fA-F0-9]{32}', api_hash or '')):
+                raise RuntimeError('Invalid MTProto settings')
             self.mt = MTMedia(token, int(api_id), api_hash)
 
     async def call(self, method, **params):
@@ -104,18 +107,26 @@ class Telegram:
         return (info['status'] in ('creator', 'administrator', 'member') or
                 info['status'] == 'restricted' and info.get('is_member') is True)
 
-    async def stream(self, item, byte_range, origin=None):
+    async def stream(self, item, byte_range, origin=None, *, preload=False):
         if byte_range and not re.fullmatch(r'bytes=(?:\d{1,15}-\d{0,15}|-\d{1,15})', byte_range):
             raise HTTPException(416)
-        if self.slots.locked():
-            raise HTTPException(503)
-        await self.slots.acquire()
+        # Leave at least one slot for foreground starts and seeks. Speculative
+        # requests never queue ahead of a viewer waiting for a slot.
+        if preload and (self.slots.locked() or self.transfers >= 3):
+            raise HTTPException(503, headers={'Retry-After': '1'})
+        try:
+            async with asyncio.timeout(2):
+                await self.slots.acquire()
+        except TimeoutError:
+            raise HTTPException(503, headers={'Retry-After': '1'}) from None
+        self.transfers += 1
         upstream = stream = writer = source = None
         size = item['file_size']
         fid = item['file_id']
         first = None
 
         async def cleanup():
+            self.transfers -= 1
             self.slots.release()
             if writer:
                 writer.close()
@@ -218,10 +229,14 @@ def configure(app, *, telegram=None, database=None):
     groups = {int(c) for c in os.environ['VIDIK_CHAT_IDS'].split(',') if c.strip()}
     if not groups or max(groups) >= 0 or not tg.token:
         raise RuntimeError('Missing Vidik group or token')
+    preload = os.getenv('VIDIK_PRELOAD') or '2'
+    if not re.fullmatch('[0-3]', preload):
+        raise RuntimeError('VIDIK_PRELOAD must be 0..3')
     db = database or sqlite3.connect('file:/data/bot.sqlite3?mode=rw', uri=True, timeout=1)
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA cache_size=-1024')
-    for table in ('vidik_groups', 'cards', 'attachments', 'participants', 'votes', 'bookmarks', 'keyboard_updates', 'playback'):
+    for table in ('vidik_groups', 'cards', 'visible_files', 'participants', 'votes', 'bookmarks',
+                  'keyboard_targets', 'keyboard_updates', 'playback'):
         db.execute(f'SELECT 1 FROM {table} LIMIT 0')
     def enabled(chat):
         return chat in groups and db.execute('SELECT 1 FROM vidik_groups WHERE chat=?', (chat,)).fetchone()
@@ -250,7 +265,7 @@ def configure(app, *, telegram=None, database=None):
             sessions.popitem(last=False)
         response.set_cookie(cookie, key, secure=True, httponly=True, samesite='strict', max_age=3600)
         return {'id': user['id'], 'name': user['first_name'],
-                'preload':max(0,min(3,int(os.getenv('VIDIK_PRELOAD') or 2)))}
+                'preload':int(preload)}
 
     async def identity(request: Request, response: Response):
         response.headers['Cache-Control'] = 'private, no-store'
@@ -279,7 +294,7 @@ def configure(app, *, telegram=None, database=None):
             if unavailable:
                 raise startup_error(503, 'membership_unavailable')
             raise startup_error(403, 'no_access')
-        return chats
+        return chats, unavailable
 
     async def publication(pid: int, user=Depends(identity)):
         row = db.execute('SELECT chat FROM cards WHERE id=?', (pid,)).fetchone()
@@ -295,15 +310,19 @@ def configure(app, *, telegram=None, database=None):
                    cursor: str = '', chats=Depends(scope), user=Depends(identity)):
         if sort not in ('personal', 'history', 'new', 'best', 'saved', 'random') or offset < 0 or days not in (0, 7, 30):
             raise HTTPException(400)
-        if cursor and (sort != 'personal' or not re.fullmatch(r'\d{1,18}:[0-3]:-?\d{1,18}:-?\d{1,18}', cursor)):
+        if cursor and not (sort == 'personal' and re.fullmatch(r'\d{1,18}:[0-3]:-?\d{1,18}:-?\d{1,18}', cursor)
+                or sort in ('new', 'saved', 'best', 'history') and re.fullmatch(sort + r':\d{1,18}:-?\d{1,18}', cursor)):
             raise HTTPException(400)
-        return page(db, chats, user['id'], sort, offset, days, cursor, tg.mt is not None, tg.disk)
+        allowed, partial = chats
+        return dict(page(db, allowed, user['id'], sort, offset, days, cursor, tg.mt is not None, tg.disk),
+                    partial=partial)
 
     @app.get('/api/stats')
     async def stats(days: int = 0, chats=Depends(scope), user=Depends(identity)):
         if days not in (0, 7, 30):
             raise HTTPException(400)
-        return summary(db, chats, user['id'], days)
+        allowed, partial = chats
+        return dict(summary(db, allowed, user['id'], days), partial=partial)
 
     @app.post('/api/posts/{pid}/progress')
     async def progress(watched: bool, post=Depends(publication), user=Depends(identity)):
@@ -335,7 +354,7 @@ def configure(app, *, telegram=None, database=None):
                 db.execute('INSERT OR REPLACE INTO participants VALUES (?,?,?,?)',
                            (chat, uid, name, user.get('username')))
             db.execute('''INSERT OR REPLACE INTO keyboard_updates
-                SELECT chat,message,? FROM deliveries WHERE chat=? AND card=? AND missing<2''',
+                SELECT chat,message,? FROM keyboard_targets WHERE chat=? AND card=? AND missing<2''',
                 (time.time_ns(), chat, post['id']))
         return voters(db, post, uid)
 
@@ -347,20 +366,20 @@ def configure(app, *, telegram=None, database=None):
         return saved
 
     @app.get('/api/posts/{pid}/media/{position}')
-    async def media(position: int, request: Request, post=Depends(publication)):
-        item = db.execute('SELECT * FROM attachments WHERE publication=? AND position=?',
+    async def media(position: int, request: Request, preload: bool = False, post=Depends(publication)):
+        item = db.execute('SELECT * FROM visible_files WHERE publication=? AND position=?',
                           (post['delivery'], position)).fetchone()
         if not item:
             raise HTTPException(404)
-        mid = post['live_message']
-        if not item['file_size'] or item['file_size']>20*MIB:
+        mid = item['origin'] or post['live_message']
+        if not item['origin'] and (not item['file_size'] or item['file_size']>20*MIB):
             # Legacy albums keep reactions on a separate summary message.
             part = db.execute('''SELECT message,part FROM album_parts WHERE chat=? AND source=? AND url=?
                 AND part BETWEEN 0 AND ? ORDER BY part DESC LIMIT 1''',
                 (post['chat'],post['source'],post['url'],position)).fetchone()
             if part:
                 mid = part['message'] + position - part['part']
-        return await tg.stream(item, request.headers.get('range'), (post['chat'], mid))
+        return await tg.stream(item, request.headers.get('range'), (post['chat'], mid), preload=preload)
 
     @app.get('/api/posts/{pid}/avatar/{uid}')
     async def avatar(uid: int, post=Depends(publication)):

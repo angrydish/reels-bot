@@ -10,6 +10,7 @@ button { display: flex; align-items: center; justify-content: center; background
 button:active { opacity: .78; }
 main { max-width: 500px; height: 100vh; height: var(--tg-viewport-stable-height, 100dvh); margin: auto; display: flex; flex-direction: column; background: #101114; }
 .viewport { flex: 1; position: relative; min-height: 0; overflow: hidden; }
+.notice { position:absolute; z-index:3; top:calc(54px + var(--top)); left:50%; transform:translateX(-50%); background:#101114ed; border-radius:12px; padding:8px 12px; width:max-content; max-width:90%; font-size:13px; pointer-events:none; }
 .feed, article, .slides, .slides button, .surface, video, .slides img { height: 100%; width: 100%; }
 .feed { overflow-y: auto; scroll-snap-type: y mandatory; overscroll-behavior: contain; }
 article, .slides button { scroll-snap-align: start; scroll-snap-stop: always; position: relative; }

@@ -97,7 +97,10 @@ class RichTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(DownloadError):
             await self.service.process(job, self.bot)
         self.bot.do_api_request.assert_awaited_once()
-        self.assertFalse(self.store.was_sent(-100, 42, URL))
+        self.assertEqual(self.store.sent_kind(-100, 42, URL), 'unconfirmed')
+        with self.assertRaisesRegex(DownloadError, 'Проверь чат'):
+            await self.service.process(job, self.bot)
+        self.bot.do_api_request.assert_awaited_once()
         self.assertIsNone(self.store.toggle_vote(-100, 123, 1, 0))
 
     async def test_real_ptb_multipart_contains_slideshow_audio_keyboard_and_topic(self):

@@ -66,8 +66,8 @@ const icons = [Clapperboard, Trophy, Bookmark, CircleUserRound]
 type Actions = {saved: boolean, vote: number, save(): void, react(i: number): void, inspect(i: number): void}
 const time = (t: number) => `${Math.floor(t/60)}:${String(Math.floor(t%60)).padStart(2, '0')}`
 
-function Card({post, active, preload, ready, sound, actions, progress}: {
-  preload:boolean, ready():void
+function Card({post, active, preload, ready, sound, actions, progress, congested}: {
+  preload:boolean, ready():void, congested():void
   progress(p:Post, watched:boolean):void
   post: Post, active: boolean, sound: Sound, actions: Actions
 }) {
@@ -105,6 +105,21 @@ function Card({post, active, preload, ready, sound, actions, progress}: {
   const videoSlide = album && file?.kind === 'video'
   const src = videoSlide ? file.src : post.src
   const warm = preload && (!album || videoSlide)
+  // Keep the buffered element on a swipe. Promote a rejected or still
+  // unstarted preload to a foreground request instead of retrying at low priority.
+  const warmed = useRef('')
+  const [promoted,setPromoted] = useState(false)
+  const background = warm && !active || active && warmed.current===src && !promoted
+  const mediaUrl = background && src.startsWith('/api/') ?
+    `${src}${src.includes('?')?'&':'?'}preload=1` : src
+  useLayoutEffect(()=>{
+    const el=media.current!
+    if (!active) {
+      warmed.current=warm ? src : ''
+      setPromoted(false)
+      if (!warm && el.currentSrc) el.load()
+    } else if (background && (!el.readyState || el.error)) setPromoted(true)
+  },[active,warm,src,background])
   const poster = videoSlide ? '' : post.slides[slide] ?? post.poster
   const report = useRef(progress)
   report.current = progress
@@ -199,14 +214,14 @@ function Card({post, active, preload, ready, sound, actions, progress}: {
     sync()
     document.addEventListener('visibilitychange', sync)
     return () => { ++attempt.current; document.removeEventListener('visibilitychange', sync); el.pause() }
-  }, [active,src,file?.large])
+  }, [active,mediaUrl,file?.large])
   useEffect(()=>{
     const el=media.current!
     setDragTime(null)
     setElapsed(el.currentTime)
     setDuration(el.duration || 0)
     setFailed(!!el.error)
-  },[src,active])
+  },[mediaUrl,active])
   function restoreSound() {
     // Unmute synchronously inside the gesture, before React's next render.
     const el = media.current!
@@ -230,14 +245,20 @@ function Card({post, active, preload, ready, sound, actions, progress}: {
   const loading = src ? playback==='loading' : album && !photoReady
   return <article aria-label={post.title} style={{'--poster': poster && active ? `url("${poster}")` : 'none'} as React.CSSProperties}>
     <video ref={media} muted={volume.muted} loop playsInline preload={warm || active ? 'auto' : 'none'}
-      src={(active || warm) && !file?.large && src || undefined}
+      src={(active || warm) && !file?.large && mediaUrl || undefined}
       poster={!album && post.poster || undefined} className={album && !videoSlide ? 'soundtrack' : ''}
       onTimeUpdate={e => setElapsed(e.currentTarget.currentTime)}
       onLoadedMetadata={e=>setDuration(e.currentTarget.duration)}
       onPlaying={()=>{if(active){setPlayback('playing');ready()}}}
       onWaiting={e=>{if(active && !e.currentTarget.paused) setPlayback('loading')}}
       onPause={e=>{if(active && !document.hidden && e.currentTarget.paused) setPlayback('paused')}}
-      onError={() => setFailed(true)} />
+      onError={() => {
+        if (background) {
+          congested()
+          if (active && mediaUrl!==src) { setPromoted(true);return }
+        }
+        setFailed(true)
+      }} />
     {album && <div className="slides" style={{position:'absolute',inset:0}} onScroll={e => {
       const el = e.currentTarget
       const next=Math.round(el.scrollLeft / el.clientWidth)
@@ -340,7 +361,13 @@ function App({user}: {user: User|null}) {
   const [buffered,setBuffered] = useState<number>()
   const [prefetch,setPrefetch] = useState<number[]>([])
   const ahead = new Set<number>()
-  const depth = user ? user.preload ?? 1 : 0
+  const [slow,setSlow] = useState(false)
+  useEffect(()=>{
+    if (!slow) return
+    const timer=window.setTimeout(()=>setSlow(false),30000)
+    return ()=>clearTimeout(timer)
+  },[slow])
+  const depth = Math.min(slow ? 1 : 3, user ? user.preload ?? 1 : 0)
   for (let i=index+1; i<order.length && ahead.size<depth; i++) {
     const file = order[i].files?.[0]
     if (file?.kind==='video' && !file.large) ahead.add(i)
@@ -361,7 +388,7 @@ function App({user}: {user: User|null}) {
   },[current,buffered,tab,user,upcoming])
   useEffect(()=>{
     if (!user || tab!==0 || !current) return
-    const refresh = ()=>{ if (!document.hidden) void live.votes(current) }
+    const refresh = ()=>{ if (!document.hidden) live.refresh(current) }
     const timer = window.setInterval(refresh,20000)
     document.addEventListener('visibilitychange',refresh)
     return ()=>{clearInterval(timer);document.removeEventListener('visibilitychange',refresh)}
@@ -402,6 +429,7 @@ function App({user}: {user: User|null}) {
           {order.map((post,i) => user && Math.abs(i-index)>1 && !ahead.has(i) ? <article key={post.id}/> :
             <Card key={post.id} post={post} active={order[index] === post} progress={live.progress}
             ready={()=>setBuffered(post.id)} preload={ahead.has(i) && prefetch.includes(post.id)}
+            congested={()=>setSlow(true)}
             sound={sound} actions={{
               saved: post.saved ?? saved[post.id], vote: post.vote ?? votes[post.id],
               inspect: async filter => {
@@ -413,7 +441,7 @@ function App({user}: {user: User|null}) {
                 setSheet({id:post.id, filter})
               },
               save: () => user ? live.save(post) : setSaved(saved.map((v,i) => i === post.id ? !v : v)),
-              react: n => user ? live.votes(post.id, post.vote===n ? -1 : n) :
+              react: n => user ? live.react(post,n) :
                 setVotes(votes.map((v,i) => i === post.id ? (v === n ? -1 : n) : v)),
             }}/>)}
         </div>
@@ -452,8 +480,10 @@ function App({user}: {user: User|null}) {
             {tab === 1 && <b>{i+1}</b>}{p.poster && <img loading="lazy" src={p.poster} alt=""/>}
             <div><strong>{p.author}</strong><p>{p.title}</p><small>{p.chat.name} · Реакции: {score(p)}</small></div>
           </button>)}
+        {tab===1 && user && <button onClick={()=>live.load(true)}>Обновить рейтинг публикаций</button>}
         {live.more && <button onClick={()=>live.load()}>Показать ещё</button>}
       </div>}
+      {live.notice && !live.error && <div role="status" className="notice">{live.notice}</div>}
     </div>
     <nav>{icons.map((Icon,i) => <button key={i} aria-pressed={tab===i}
       onClick={() => {setSelected(null);i === 0 ? open(0) : setTab(i)}}><Icon size={22}/>{tabs[i]}</button>)}</nav>

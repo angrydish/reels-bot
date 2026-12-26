@@ -318,6 +318,7 @@ class TikTokHandlerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_receive_and_send_use_normal_queue_streaming_reactions_and_cache(self):
         self.store.set_auto_delete(-100, True)
+        self.message.entities = [SimpleNamespace(type='url', offset=0, length=len(SHORT))]
         await self.service.receive(self.update, None)
         job = self.service.queue.get_nowait()
         self.assertEqual(job.urls, [SHORT])
@@ -369,9 +370,10 @@ class TikTokHandlerTests(unittest.IsolatedAsyncioTestCase):
         with patch('reels_bot.bot.download', AsyncMock(side_effect=DownloadError('TikTok unavailable'))):
             with self.assertRaises(DownloadError):
                 await self.service.process(Job(self.message, [SHORT], True), self.bot)
+        self.assertFalse(self.store.was_sent(-100, 7, SHORT))
         self.bot.send_video.side_effect = RuntimeError('Telegram failed')
         with patch('reels_bot.bot.download', self.fake_download):
             with self.assertRaises(RuntimeError):
                 await self.service.process(Job(self.message, [SHORT], True), self.bot)
         self.message.delete.assert_not_awaited()
-        self.assertFalse(self.store.was_sent(-100, 7, SHORT))
+        self.assertEqual(self.store.sent_kind(-100, 7, SHORT), 'unconfirmed')

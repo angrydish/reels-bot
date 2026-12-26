@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
-from telegram.error import NetworkError
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter
 
 from reels_bot.bot import ReelsBot
 from reels_bot.core import Store
@@ -165,7 +165,7 @@ class VKBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.bridge.store.bind(peer, self.bridge.store.code(-100, 7)))
 
     def update(self):
-        message = SimpleNamespace(chat_id=-100, message_thread_id=7, sender_chat=None, reply_text=AsyncMock())
+        message = SimpleNamespace(chat_id=-100, message_thread_id=7, is_topic_message=True, sender_chat=None, reply_text=AsyncMock())
         update = SimpleNamespace(effective_user=SimpleNamespace(id=42), effective_message=message,
                                  effective_chat=SimpleNamespace(id=-100, type='supergroup'))
         context = SimpleNamespace(args=[], bot=SimpleNamespace(get_chat_member=AsyncMock(
@@ -293,6 +293,16 @@ class VKBridgeTests(unittest.IsolatedAsyncioTestCase):
             await self.bridge.process(job, SimpleNamespace(send_video=AsyncMock(side_effect=NetworkError('secret token'))))
         self.assertEqual(self.store.db.execute('SELECT status FROM vk_jobs').fetchone()[0], 'uncertain')
         self.assertNotIn('secret', self.bridge.client.notify.call_args.args[1])
+
+    async def test_explicit_rejections_are_not_uncertain_sends(self):
+        self.target()
+        await self.bridge.event(self.event())
+        job = self.service.queue.get_nowait()
+        with patch('reels_bot.vk_bridge.download_vk', self.fake_download):
+            for exc in (BadRequest('bad thread'), Forbidden('no access'), RetryAfter(12)):
+                await self.bridge.process(job, SimpleNamespace(send_video=AsyncMock(side_effect=exc)))
+                self.assertEqual(self.store.db.execute('SELECT status FROM vk_jobs').fetchone()[0], 'failed')
+                self.assertIn('отклонил', self.bridge.client.notify.call_args.args[1])
 
     async def test_existing_worker_processes_vk_job_without_second_download_worker(self):
         self.target()

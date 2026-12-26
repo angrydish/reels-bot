@@ -17,10 +17,20 @@ class Disk:
     @classmethod
     def configured(cls):
         path = os.getenv('VIDIK_CACHE_DIR')
-        return cls(path or '.', int(os.getenv('VIDIK_CACHE_MB') or 200)*MIB if path else 0)
+        budget = os.getenv('VIDIK_CACHE_MB') or '200'
+        if path and not re.fullmatch('[0-9]{1,4}', budget):
+            raise ValueError('VIDIK_CACHE_MB must be 0..9999')
+        return cls(path or '.', int(budget)*MIB if path else 0)
 
     def path(self, file_id):
         return self.root / hashlib.sha256(file_id.encode()).hexdigest()
+
+    def contains(self, file_id, size):
+        stream = self.open(file_id, size, touch=False)
+        if not stream:
+            return False
+        stream.close()
+        return True
 
     def open(self, file_id, size, *, touch=True):
         if not self.limit:
@@ -66,7 +76,8 @@ class Disk:
                     os.fchmod(lock.fileno(), 0o660)
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 if path and path.exists():
-                    return None
+                    if path.is_symlink() or path.stat().st_size == size or not self.remove_idle(path):
+                        return None
                 entries = []
                 used = pending = 0
                 for entry in self.root.iterdir():

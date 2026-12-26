@@ -151,6 +151,18 @@ class PlainPhotoTests(unittest.TestCase):
         with self.assertRaisesRegex(PhotoError, 'ALBUM_UNAVAILABLE'):
             normalize_product({'__typename': 'GraphSidecar', 'display_url': IMAGE})
 
+    def test_incomplete_video_and_carousel_cannot_be_cached_as_cover(self):
+        from yt_dlp import YoutubeDL
+        image = {'node': {'__typename': 'GraphImage', 'id': '1', 'display_url': IMAGE}}
+        for data in ({'edges':[image, None, image]}, {'edges':[image]}, {'edges':[image,image], 'count':3}):
+            with self.assertRaises(PhotoError):
+                normalize_product({'__typename':'GraphSidecar', 'edge_sidecar_to_children':data})
+        with YoutubeDL({'quiet':True}, auto_init=False) as ydl:
+            extractor = instagram_extractor()
+            extractor.set_downloader(ydl)
+            with self.assertRaises(PhotoError):
+                extractor._extract_product({'pk':'123456789', 'media_type':2, 'display_url':IMAGE})
+
     def test_graphvideo_remains_video(self):
         normalized = normalize_product({'__typename': 'GraphVideo', 'id': '123', 'is_video': True,
                                         'video_url': IMAGE + '&video=1', 'display_url': IMAGE})
@@ -328,6 +340,18 @@ class RealImageNormalizationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_real_webp_is_converted_to_small_jpeg(self):
         await self.check_format('webp', ['-c:v', 'libwebp'])
+
+    async def test_large_webp_decode_and_diagnostic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for size in ('4112x2084','4200x3200'):
+                path = Path(tmp) / (size+'.webp')
+                subprocess.run(['ffmpeg','-v','error','-filter_threads','1','-f','lavfi','-i','color=s='+size,
+                                '-frames:v','1','-threads','1',str(path)],check=True)
+                if size=='4112x2084':
+                    self.assertTrue((await normalize_photo(path)).is_file())
+                else:
+                    with self.assertRaisesRegex(DownloadError, '13 Мп'):
+                        await normalize_photo(path)
 
     async def test_real_avif_is_converted_to_small_jpeg(self):
         await self.check_format('avif', ['-c:v', 'libaom-av1', '-cpu-used', '8', '-still-picture', '1'])

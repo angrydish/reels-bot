@@ -111,9 +111,17 @@ def normalize_product(product, children=True):
         if not media:
             edges = nested(result, 'edge_sidecar_to_children', 'edges')
             if isinstance(edges, list):
-                media = [edge.get('node') for edge in edges[:MAX_ALBUM_ITEMS + 1] if isinstance(edge, dict)]
+                if any(not isinstance(edge, dict) for edge in edges[:MAX_ALBUM_ITEMS + 1]):
+                    raise PhotoError('ALBUM_UNAVAILABLE')
+                media = [edge.get('node') for edge in edges[:MAX_ALBUM_ITEMS + 1]]
+                count = nested(result, 'edge_sidecar_to_children', 'count')
+                if isinstance(count, int) and count > len(edges):
+                    raise PhotoError('ALBUM_UNAVAILABLE')
         if media:
-            if not all(isinstance(item, dict) for item in media[:MAX_ALBUM_ITEMS + 1]):
+            count = result.get('carousel_media_count')
+            if (not isinstance(media, list) or len(media) < 2
+                    or isinstance(count, int) and count > len(media)
+                    or not all(isinstance(item, dict) for item in media[:MAX_ALBUM_ITEMS + 1])):
                 raise PhotoError('ALBUM_UNAVAILABLE')
             result['carousel_media'] = [normalize_product(item, children=False)
                                        for item in media[:MAX_ALBUM_ITEMS + 1]]
@@ -199,6 +207,10 @@ def instagram_extractor():
     class PhotoMusicInstagramIE(InstagramIE):
         def _extract_product_media(self, product_media):
             info = super()._extract_product_media(product_media)
+            if (product_media.get('is_video') or product_media.get('media_type') == 2 or
+                    product_media.get('__typename') in ('GraphVideo', 'XDTGraphVideo')):
+                if not info.get('formats') and not info.get('url'):
+                    raise PhotoError('No video formats found')
             info['thumbnails'] = photo_candidates({**product_media, 'thumbnails': info.get('thumbnails') or []})
             info['_photo_dimensions'] = photo_dimensions(product_media, info['thumbnails'])
             return info
@@ -355,6 +367,8 @@ def fetch(ydl, url, directory, music_video=False, *, budget=None, large_video=Fa
         info = public_photo_info(ydl, url)
     while info and info.get('_type') in ('playlist', 'multi_video'):
         entries = list(islice(info.get('entries') or (), MAX_ALBUM_ITEMS + 1))
+        if not all(isinstance(entry, dict) for entry in entries):
+            raise PhotoError('ALBUM_UNAVAILABLE')
         if not music_video and len(entries) > 1:
             return fetch_album(ydl, info, entries, directory)
         first = next(iter(entries), None)
