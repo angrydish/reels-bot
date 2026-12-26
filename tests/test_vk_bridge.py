@@ -12,7 +12,6 @@ from telegram.error import NetworkError
 
 from reels_bot.bot import ReelsBot
 from reels_bot.core import Store
-from reels_bot.downloader import DownloadError
 from reels_bot.vk_bridge import (BridgeStore, VKBridge, VKClient, VKConfig, VKError,
                                  download_vk, safe_server, video_urls)
 from reels_bot.workers.vk import fetch, normalize_vk, options

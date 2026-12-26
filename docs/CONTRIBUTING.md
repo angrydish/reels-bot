@@ -9,12 +9,12 @@ feat/* или fix/* → push → pull request → обязательные пр�
                                               ↓
                     проверка merge → сборка и тесты точного образа
                                               ↓
-                    vX.Y.Z → private GHCR :vX.Y.Z → GitHub Release
+                    три образа GHCR :vX.Y.Z и :latest → GitHub Release
                                               ↓
-                    ручной ./update.sh → healthcheck / откат
+                    ручное обновление через Compose или ./update.sh X.Y.Z
 ```
 
-**В `main` напрямую не пушим**, в том числе администратор. На сервере код не редактируем и образы не собираем. Автоматического merge нет: слияние — отдельное осознанное действие после зелёных проверок.
+**В `main` напрямую не пушим**, в том числе администратор. Слияние выполняется вручную после зелёных проверок. Изменения кода и конфигурации вносим через PR.
 
 ## 1. Отдельная ветка
 
@@ -64,6 +64,8 @@ docker run --rm --network none --memory=384m --cpus=1 --pids-limit=64 \
   -v "$PWD/tests:/app/tests:ro" -v "$PWD/deploy:/app/deploy:ro" -v "$PWD/tools:/app/tools:ro" \
   reels-bot:ci python -m unittest discover -s tests -v
 python3 tests/deploy_smoke.py reels-bot:ci
+python3 tests/miniapp_smoke.py reels-bot:ci
+bash tools/miniapp.sh
 ```
 
 CI запускается при открытии и обновлении PR в `main`, без дублирующего запуска на push. До открытия PR полный прогон можно запустить вручную через Actions → CI → Run workflow на своей ветке. На PR нет публикации пакета и серверных secrets. Для merge обязательны `PR policy` и `Tests (1 CPU, 384 MiB)`, актуальная база `main` и закрытые обсуждения. Используется только **Squash and merge**: один PR — один коммит в `main`. После merge рабочая ветка удаляется автоматически.
@@ -72,21 +74,24 @@ CI запускается при открытии и обновлении PR в 
 
 ```bash
 npm ci --prefix tests/browser --ignore-scripts
-CHROME_BIN="$(command -v google-chrome)" WEB_ORIGIN=http://127.0.0.1:27341 node tests/browser/feed.cjs
+container=$(docker run --rm -d -p 127.0.0.1::8000 "ghcr.io/angrydish/reels-bot-web:v$(cat VERSION)")
+export WEB_ORIGIN="http://$(docker port "$container" 8000/tcp)"
+curl --retry 8 --retry-connrefused --retry-all-errors --retry-delay 1 -fsS "$WEB_ORIGIN/health"
+CHROME_BIN="$(command -v google-chrome)" node tests/browser/feed.cjs
+docker stop "$container"
 ```
 
 ## 4. Что происходит после merge
 
-`Release and deploy` проверяет, что commit действительно пришёл из слитого PR, ещё раз проверяет согласованность версии/changelog, собирает образ и повторно прогоняет все тесты и Docker smoke-тест именно на нём.
+`Release and deploy` проверяет, что commit пришёл из слитого PR, сверяет версию и changelog. Проверки образов бота, Web и Caddy выполняются при каждом выпуске. Chromium запускается в CI для изменений, требующих проверки Web.
 
 Затем:
 
-1. Приватный образ публикуется как `ghcr.io/angrydish/reels-bot:vX.Y.Z`. OCI labels содержат версию, полный commit SHA, исходный репозиторий и URL релиза.
+1. Публикуются [три пакета GHCR](DEPLOYMENT.md#установка-из-клона) с тегом `vX.Y.Z`. После проверки всех трёх `tools/promote.sh` переводит `latest` на соответствующие digest. OCI labels содержат версию, commit SHA и исходный репозиторий.
 2. Git-тег `vX.Y.Z` создаётся **на merge commit**, не на текущий случайный HEAD.
 3. Создаётся draft GitHub Release с changelog и файлами: `CHANGELOG.md`, `release.json`, `reels-bot-vX.Y.Z-deploy.tar.gz`, `SHA256SUMS`. Комплект собирается по allowlist и не содержит `.env`, cookies, базы или SSH-ключей. GitHub отдельно предоставляет архивы исходников по тегу.
-4. Только после загрузки файлов draft публикуется. Включены **immutable releases**: опубликованные тег и файлы фиксируются. GHCR сам по себе не блокирует ручное перемещение image tag; наш pipeline никогда его не перезаписывает, а VPS всегда использует digest.
-5. При `AUTO_DEPLOY=true` тот же digest отправляется на VPS. GitHub показывает deployment `production` со ссылками на релиз и лог. Новый `main`, появившийся во время сборки старого релиза, не заменяется старым деплоем.
-6. После успешного запуска старые локальные production-образы бота удаляются адресно; текущий и предыдущий для rollback сохраняются. Образы чужих/остановленных контейнеров и ручные теги не затрагиваются. Это не удаление версий из GHCR и не глобальный Docker prune.
+4. Только после загрузки файлов draft публикуется. Включены **immutable releases**: опубликованные Git-тег и файлы фиксируются. Pipeline не заменяет версионные теги образов.
+5. По умолчанию VPS обновляется вручную. Опциональный SSH-деплой при `AUTO_DEPLOY=true` передаёт digest **только бота**. Для установки с Mini App он не подходит.
 
 Release и deployment — разные результаты: релиз может быть опубликован, но не установлен из-за нехватки диска или проваленного healthcheck. В этом случае Actions красный, статус deployment — failure, прежний образ возвращается без отката базы. Не удаляй релиз и не перевешивай тег ради повторной попытки.
 

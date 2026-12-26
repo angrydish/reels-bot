@@ -11,7 +11,7 @@ from yt_dlp import YoutubeDL
 from reels_bot.bot import Job, ReelsBot
 from reels_bot.core import Store, extract_urls, normalize_url
 from reels_bot.download_limits import DownloadLimitExceeded
-from reels_bot.downloader import DownloadError, download, failure_message, read_album
+from reels_bot.downloader import download, failure_message, read_album
 from reels_bot.workers.tiktok import TikTokError, fetch, media_url, options, resolve_url, save_asset, tiktok_extractor
 
 SHORT = 'https://vt.tiktok.com/ZSpNGABeo/'

@@ -257,7 +257,7 @@ class Updater(Deployer):
         if not state and 'VIDIK_ENABLED' not in (self.root / '.env').read_text():
             return None
         if 'VIDIK_ENABLED' not in self.compose_file.read_text():
-            raise DeploymentError('Install the 2.2.0 production Compose file')
+            raise DeploymentError('Install the production Compose file (compose.prod.yaml) from the target release')
         config = json.loads(self.compose(self.env['BOT_IMAGE'], '--profile', 'miniapp', 'config', '--format', 'json'))
         services = config['services']
         env = services['bot']['environment']
@@ -267,7 +267,7 @@ class Updater(Deployer):
         if not state and flag == 'false' and not legacy:
             return None
         if not all(name in services for name in MiniApp.services):
-            raise DeploymentError('Install the 2.2.0 production Compose file')
+            raise DeploymentError('Install the production Compose file (compose.prod.yaml) from the target release')
         if 'adopted' not in state:
             state = {}
         return MiniApp(self, flag == 'true', env, state)

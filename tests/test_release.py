@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from urllib.error import HTTPError
 
 from tools.release import (GitHub, IMAGE, REPO, WEB, ReleaseError, bundle, changelog_sections,
-                           deployment, deployment_status, ensure_tag, merged_pr, publish_release,
+                           deployment, deployment_status, merged_pr, publish_release,
                            registry_image, validate_policy, verify_image, version_tuple)
 
 SHA = 'a' * 40

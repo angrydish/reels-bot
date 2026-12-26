@@ -4,7 +4,6 @@ Run on a Docker host, NOT inside the bot: python3 tests/deploy_smoke.py reels-bo
 No registry, SSH, Telegram token, production directories or production project are used.
 """
 import json
-import os
 import subprocess
 import sys
 import tempfile

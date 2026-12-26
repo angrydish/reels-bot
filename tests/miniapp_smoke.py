@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from deploy.deploy import DeploymentError, IMAGE_SOURCE
-from deploy.update import MiniApp, Updater
+from deploy.update import Updater
 
 
 def main(image):
