@@ -232,7 +232,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 await self.service.process(Job(self.message, [URL], True), self.bot)
         self.message.delete.assert_not_awaited()
-        self.assertFalse(self.store.was_sent(-100, 7, URL))
+        self.assertEqual(self.store.sent_kind(-100, 7, URL), 'unconfirmed')
 
     async def test_disabled_during_download(self):
         with patch('reels_bot.bot.download', self.fake_download):
@@ -417,7 +417,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         app = SimpleNamespace(bot=SimpleNamespace(set_my_commands=AsyncMock()))
         try:
             await self.service.initialize(app)
-            self.assertEqual(len(self.service.workers), 1)
+            self.assertEqual([task.get_name() for task in self.service.workers], ['media', 'keyboards'])
         finally:
             await self.service.stop(app)
         self.assertTrue(all(worker.done() for worker in self.service.workers))
@@ -538,6 +538,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         with patch('reels_bot.bot.time') as clock, \
              patch('reels_bot.bot.render_music', side_effect=RenderTimeout('timeout')) as render:
             clock.monotonic.return_value = 100
+            clock.time_ns.return_value = 123456
             await self.service.process(Job(self.message, [URL], True), self.bot)
             self.bot.send_photo.assert_awaited_once()
             update = self.music_update(register=False)

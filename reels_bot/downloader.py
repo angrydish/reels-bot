@@ -23,6 +23,8 @@ MAX_AUDIO_BYTES = 8_000_000
 MAX_RENDER_BYTES = 16_000_000
 MAX_RENDER_JPEG_PIXELS = 13_000_000
 MAX_RENDER_PNG_PIXELS = 8_000_000
+MAX_WEBP_PIXELS = 13_000_000
+MAX_AVIF_PIXELS = 8_000_000
 RENDER_TIMEOUT = 15
 MAX_ALBUM_ITEMS = 20
 MAX_ALBUM_BYTES = 48_000_000
@@ -393,21 +395,37 @@ async def download(url, directory, cookies=None, timeout=150, *, music_video=Fal
     return video
 
 
+def check_pixel_error(log, limit, *, render=False):
+    if not log.is_file():
+        return
+    size = re.search(r'Picture size (\d{1,6})x(\d{1,6}) exceeds specified max pixel count '
+                     + str(limit) + r'\b', read_tail(log))
+    if size:
+        width, height = map(int, size.groups())
+        LOG.warning('%s failed: reason=photo_pixels width=%d height=%d limit=%d',
+                    'Music render' if render else 'Photo conversion', width, height, limit)
+        suffix = 'Фото остаётся в чате.' if render else 'Исходное сообщение не удалено.'
+        raise DownloadError(f'Разрешение фото {width}×{height} слишком велико. '
+                            f'Лимит — {limit // 1_000_000} Мп. {suffix}')
+
+
 async def normalize_photo(path):
     """Convert only non-Telegram image formats, after the yt-dlp process has exited."""
     path = Path(path)
     if path.suffix in ('.jpg', '.png'):
         return path
     output = path.with_suffix('.jpg')
+    limit = MAX_WEBP_PIXELS if path.suffix == '.webp' else MAX_AVIF_PIXELS
+    log = path.with_suffix('.convert.log')
     try:
         if path.suffix not in ('.webp', '.avif') or path.is_symlink() or not 0 < path.stat().st_size <= MAX_PHOTO_BYTES:
             raise ValueError
         code = await run_process(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
             '-max_alloc', '67108864', '-filter_threads', '1', '-protocol_whitelist', 'file,pipe',
-            '-threads', '1', '-max_pixels', '8000000', '-i', str(path), '-map', '0:v:0',
+            '-threads', '1', '-max_pixels', str(limit), '-i', str(path), '-map', '0:v:0',
             '-frames:v', '1', '-vf', "scale=w='min(1280,iw)':h='min(1280,ih)':force_original_aspect_ratio=decrease",
             '-c:v', 'mjpeg', '-q:v', '3', '-threads', '1', '-fs', str(MAX_PHOTO_BYTES), str(output)],
-            path.with_suffix('.convert.log'), 20, 'FFmpeg')
+            log, 20, 'FFmpeg')
         if code or not output.exists() or not 0 < output.stat().st_size <= MAX_PHOTO_BYTES:
             raise ValueError
         with output.open('rb') as stream:
@@ -417,6 +435,7 @@ async def normalize_photo(path):
         return output
     except (OSError, ValueError, DownloadError):
         output.unlink(missing_ok=True)
+        check_pixel_error(log, limit)
         LOG.warning('Photo conversion failed: reason=photo_conversion_failed')
         raise DownloadError(failure_message('Instagram', 'PHOTO_CONVERSION_FAILED')) from None
 
@@ -504,16 +523,7 @@ async def render_files(photo, audio, metadata):
         code = await run_process(args, directory / 'render.log', RENDER_TIMEOUT, 'FFmpeg',
                                  timeout_error=RenderTimeout)
         if code:
-            # Never log raw FFmpeg diagnostics, filenames or embedded metadata.
-            size = re.search(r'Picture size (\d{1,6})x(\d{1,6}) exceeds specified max pixel count '
-                             + str(pixel_limit) + r'\b',
-                             read_tail(directory / 'render.log'))
-            if size:
-                width, height = map(int, size.groups())
-                LOG.warning('Music render failed: reason=photo_pixels width=%d height=%d limit=%d',
-                            width, height, pixel_limit)
-                raise DownloadError(f'Разрешение фото {width}×{height} слишком велико для видео. '
-                                    f'Лимит — {pixel_limit // 1_000_000} Мп. Фото остаётся в чате.')
+            check_pixel_error(directory / 'render.log', pixel_limit, render=True)
             raise ValueError
         if not output.exists() or not 0 < output.stat().st_size <= MAX_RENDER_BYTES:
             raise ValueError

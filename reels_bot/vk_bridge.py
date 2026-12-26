@@ -10,15 +10,15 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 import httpx
 from telegram import InputFile
-from telegram.error import NetworkError
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter
 
 from reels_bot.downloader import MAX_BYTES, DownloadError, run_process
 from reels_bot.workers.vk import normalize_vk
+from reels_bot.workspace import workspace
 
 LOG = logging.getLogger('reels_bot.vk')
 CODE_TTL = 600
@@ -228,8 +228,14 @@ class VKBridge:
         self.store = BridgeStore(service.store.db, config.group)
         self.client = None
         self.ready = False
+        self.resume_at = 0
+
+    def pause(self):
+        self.resume_at = time.monotonic() + 10
 
     def pump(self):
+        if time.monotonic() < self.resume_at:
+            return
         for job in self.store.queued():
             if self.service.queue.full():
                 break
@@ -343,7 +349,7 @@ class VKBridge:
             self.store.status(job, 'cancelled')
             return
         try:
-            with TemporaryDirectory(prefix='reels-vk-') as tmp:
+            with workspace() as tmp:
                 path = await download_vk(job.url, tmp)
                 if self.store.route(job.peer) != target:
                     self.store.status(job, 'cancelled')
@@ -358,6 +364,9 @@ class VKBridge:
         except asyncio.CancelledError:
             # A persisted 'sending' is quarantined on restart, never blindly resent.
             raise
+        except (BadRequest, Forbidden, RetryAfter):
+            self.store.status(job, 'failed')
+            await self.notify(job.peer, 'Telegram отклонил отправку. Проверь тему и права бота или повтори позже.')
         except NetworkError:
             self.store.status(job, 'uncertain')
             await self.notify(job.peer, 'Не удалось подтвердить доставку. Проверь Telegram перед повторной отправкой.')

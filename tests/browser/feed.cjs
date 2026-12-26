@@ -13,13 +13,23 @@ async function check(browser) {
     id, chat, author:'Саша', title:'instagram', link:'https://example.com',
     shares:i ? 1 : 3, others:i ? [] : ['Нина'],
     votes:[0,0,0,0], vote:-1, saved:false,
-    files:[{src:`/ride.mp4?clip=${i}`, kind:'video'}],
+    files:[{src:`/api/posts/${id}/media/0?clip=${i}`, kind:'video'}],
   }))
   const origin = process.env.WEB_ORIGIN
   let failPreload=false
+  let votersFail=false, votePosts=0, holdVoters, holdFeed
+  let resumed
+  const delayedVotes = new Promise(resolve=>{ resumed=resolve })
+  let resumeFeed
+  const delayedFeed = new Promise(resolve=>{ resumeFeed=resolve })
   let releaseMedia
   const delayed = new Promise(resolve=>{ releaseMedia=resolve })
   await page.addInitScript(()=>{
+    const interval=window.setInterval
+    window.setInterval=(callback,ms,...args)=>{
+      if (ms===20000) window.refreshVotes=callback
+      return interval(callback,ms,...args)
+    }
     const play = HTMLMediaElement.prototype.play
     HTMLMediaElement.prototype.play = function() {
       if ((this.src.includes('clip=1') || (this.src.includes('clip=0') && sessionStorage.blockStart)) && !this.muted)
@@ -35,12 +45,13 @@ async function check(browser) {
       return route.continue()
     }
     const reply = json => route.fulfill({json})
+    if (url.pathname.endsWith('/media/0')) {
+      if (url.searchParams.get('clip')==='0') await delayed
+      if (failPreload && url.searchParams.get('clip')==='1' && url.searchParams.has('preload'))
+        return route.fulfill({status:503,body:''})
+      return route.continue({url:origin+'/ride.mp4'+url.search})
+    }
     switch (url.pathname) {
-      case '/ride.mp4':
-        if (url.searchParams.get('clip')==='0') await delayed
-        if (failPreload && url.searchParams.get('clip')==='1')
-          return route.fulfill({status:503,body:''})
-        return route.continue()
       case '/slide.svg':
         return route.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"/>'})
       case '/health': return ++health===1 ? route.abort() : reply({mode:'live'})
@@ -51,10 +62,21 @@ async function check(browser) {
         return reply({id:123,name:'Нина',preload:2})
       case '/api/feed':
         feeds.push(url.searchParams.get('sort'))
+        if (holdFeed && url.searchParams.get('sort')!=='random') await delayedFeed
+        if (url.searchParams.get('sort')==='random')
+          return reply({posts:[{...posts[0],author:'Случайный'}],unseen:2,cursor:'',more:false,chats:[chat]})
         return reply({posts,unseen:3,cursor:'',more:false,chats:[chat]})
       case '/api/stats':
         return reply({watched:1,metrics:[0,0,0],authors:[],fans:[],recipients:[],poop:[]})
       default:
+        if (url.pathname.endsWith('/voters')) {
+          if (holdVoters) await delayedVotes
+          return votersFail ? route.fulfill({status:502,json:{detail:'temporarily offline'}}) : reply([])
+        }
+        if (url.pathname.endsWith('/vote')) {
+          votePosts++
+          return reply([{id:123,name:'Нина',reaction:0}])
+        }
         if (url.pathname.endsWith('/progress')) {
           writes.push(url)
           return reply({first:writes.length===1})
@@ -75,6 +97,8 @@ async function check(browser) {
   assert.equal(sdk,2)
   assert.deepEqual(external,[])
   const [current, next, third] = await page.locator('video').elementHandles()
+  assert(await current.evaluate(el=>!el.src.includes('preload=')))
+  assert(await next.evaluate(el=>el.src.includes('preload=1')))
   assert(await third.evaluate(el=>el.paused && el.currentTime===0))
   assert(await current.evaluate(el=>!el.muted && !el.paused))
   const first = page.locator('article').first()
@@ -143,14 +167,37 @@ async function check(browser) {
   assert(await first.locator('video').evaluate(el=>el.muted))
   assert.equal(await first.locator('.soundPrompt').count(),0)
   await page.waitForFunction(()=>!!document.querySelectorAll('video')[1]?.error)
-  failPreload=false
   await page.locator('.feed').evaluate(el=>el.scrollTop=el.clientHeight)
   await page.waitForFunction(()=>document.querySelectorAll('article')[1].querySelector('video').currentTime>.1)
+  assert(await page.locator('article').nth(1).locator('video').evaluate(el=>!el.src.includes('preload=')))
   await page.locator('.feed').evaluate(el=>el.scrollTop=2*el.clientHeight)
   const album = page.locator('article').nth(2)
   await album.locator('img').first().waitFor()
   await album.getByLabel('Загрузка медиа').waitFor({state:'hidden'})
   assert.equal(await album.locator('.play').count(),0)
+  // An outstanding background read cannot swallow the vote or undo it later.
+  holdVoters=true
+  let started=page.waitForRequest('**/voters')
+  await page.evaluate(()=>{window.refreshVotes()})
+  await started
+  await album.locator('aside button').first().tap()
+  await album.locator('aside button[aria-pressed=true]').waitFor()
+  assert.equal(votePosts,1)
+  resumed()
+  votersFail=true
+  await page.evaluate(()=>{window.refreshVotes()})
+  await page.getByText('Не удалось обновить реакции').waitFor()
+  assert.equal(await page.locator('article').count(),3)
+  assert.equal(await album.locator('aside button').first().getAttribute('aria-pressed'),'true')
+  holdFeed=true
+  started=page.waitForRequest('**/api/feed?*')
+  await page.locator('header button').first().tap()
+  await started
+  await page.getByLabel('Случайный пост').tap()
+  await first.locator('strong').filter({hasText:'Случайный'}).waitFor()
+  resumeFeed()
+  await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))))
+  assert.equal(await page.locator('article').count(),1)
   blockSdk=true
   await page.reload()
   await page.getByText(/Не удалось загрузить библиотеку Telegram/).waitFor()

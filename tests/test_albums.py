@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, TelegramError, TimedOut
 
 from reels_bot.bot import Job, ReelsBot, album_cache
 from reels_bot.core import Store
@@ -184,7 +184,7 @@ class AlbumHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Store(Path(self.tmp.name) / 'db')
         self.service = ReelsBot(self.store)
-        self.message = SimpleNamespace(chat_id=-100, message_id=7, message_thread_id=5,
+        self.message = SimpleNamespace(chat_id=-100, message_id=7, message_thread_id=5, is_topic_message=True,
             from_user=SimpleNamespace(full_name='Автор'), sender_chat=None,
             delete=AsyncMock(), reply_text=AsyncMock())
         self.counter = 100
@@ -255,12 +255,25 @@ class AlbumHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.cached_media(-100, URL))
 
     async def test_failed_audio_send_is_not_a_failed_album(self):
-        self.bot.send_audio.side_effect = TelegramError('unavailable')
+        self.bot.send_audio.side_effect = BadRequest('unavailable')
         with self.assertLogs('reels_bot', level='WARNING'):
             await self.run_album(audio_status='ready')
         self.assertTrue(self.store.was_sent(-100, 7, URL))
         self.message.delete.assert_not_awaited()
         self.assertIsNone(self.store.cached_media(-100, URL))
+
+    async def test_audio_timeout_is_not_replayed_or_mistaken_for_rejection(self):
+        self.message.is_topic_message = False
+        self.bot.send_audio.side_effect = TimedOut()
+        with self.assertRaises(TimedOut):
+            await self.run_album(audio_status='ready')
+        self.assertEqual(self.store.sent_kind(-100,7,URL), 'unconfirmed')
+        with self.assertRaisesRegex(DownloadError, 'Проверь чат'):
+            await self.run_album(audio_status='ready')
+        self.bot.send_audio.assert_awaited_once()
+        self.bot.send_media_group.assert_awaited_once()
+        for request in (self.bot.send_media_group, self.bot.send_audio):
+            self.assertIsNone(request.call_args.kwargs['message_thread_id'])
 
     async def test_cached_album_and_audio_do_not_download_again(self):
         await self.run_album(audio_status='ready')
@@ -278,7 +291,7 @@ class AlbumHandlerTests(unittest.IsolatedAsyncioTestCase):
             nonlocal calls
             calls += 1
             if calls == 2:
-                raise TelegramError('second group failed')
+                raise BadRequest('second group failed')
             return await self.group(**kwargs)
         self.bot.send_media_group.side_effect = partial
         with self.assertRaises(TelegramError):
@@ -291,7 +304,7 @@ class AlbumHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.message.delete.assert_not_awaited()
 
     async def test_summary_retry_does_not_repeat_media_or_audio(self):
-        self.bot.send_message.side_effect = [TelegramError('failed summary'), SimpleNamespace(message_id=500)]
+        self.bot.send_message.side_effect = [BadRequest('failed summary'), SimpleNamespace(message_id=500)]
         with self.assertRaises(TelegramError):
             await self.run_album(audio_status='ready')
         await self.run_album(audio_status='failed')  # Later metadata can differ; sent audio is remembered.

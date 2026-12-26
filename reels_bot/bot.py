@@ -6,15 +6,13 @@ import math
 import os
 import sqlite3
 import time
-from dataclasses import dataclass
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from dotenv import load_dotenv
 from telegram import (BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, InputFile,
                       InputMediaPhoto, InputMediaVideo, ReplyParameters)
-from telegram.error import BadRequest, EndPointNotFound, Forbidden, RetryAfter, TelegramError
+from telegram.error import BadRequest, EndPointNotFound, Forbidden, NetworkError, RetryAfter, TelegramError
 from telegram.ext import (AIORateLimiter, Application, CallbackQueryHandler,
                           CommandHandler, MessageHandler, filters)
 from telegram.request import HTTPXRequest
@@ -23,14 +21,16 @@ from reels_bot.core import REACTIONS, Store, extract_urls, only_links
 from reels_bot.downloader import (MAX_ALBUM_ITEMS, MAX_BYTES, DownloadError, RenderTimeout, download, photo_has_music,
                                   read_album, render_files, render_music)
 from reels_bot.healthcheck import HealthMarker
+from reels_bot.jobs import Job, MusicJob, author_name, enqueue, restore_job, restore_message, snapshot, topic
 from reels_bot.mtupload import MTUpload
-from reels_bot.publications import Publications, attachment, rich_files
+from reels_bot.publications import Publications, attachment, fingerprint, rich_files
 from reels_bot.vk_bridge import VKBridge, VKConfig, VKJob
+from reels_bot.workspace import reclaim, workspace
 from web.backend.disk import Disk, seed_video
 
 LOG = logging.getLogger('reels_bot')
 RENDER_RETRY_DELAY = 60
-UNCONFIRMED = ('Telegram не подтвердил отправку видео. Проверь чат перед повтором. '
+UNCONFIRMED = ('Telegram не подтвердил отправку медиа. Проверь чат перед повтором. '
                'Исходное сообщение не удалено.')
 HELP = ('Кидай ссылку на Instagram, kkinstagram.com, YouTube Shorts или TikTok — пришлю видео сюда.\n'
         'Фото с музыкой автоматически соберу в видео до 30 секунд. Без музыки пришлю фото.\n'
@@ -68,6 +68,14 @@ class PollingRequest(HTTPXRequest):
         return response
 
 
+class BotRateLimiter(AIORateLimiter):
+    async def process_request(self, callback, args, kwargs, endpoint, data, rate_limit_args):
+        # PTB sleeps globally during automatic retries. Keyboard retries have
+        # their own persistent deadline and must not suspend unrelated chats.
+        retries = 0 if endpoint.lower() == 'editmessagereplymarkup' else 2
+        return await super().process_request(callback, args, kwargs, endpoint, data, retries)
+
+
 def keyboard(counts=None, music=False):
     counts = counts or [0] * len(REACTIONS)
     rows = [[InlineKeyboardButton(f'{emoji} {counts[i]}', callback_data=f'r:{i}')
@@ -96,27 +104,9 @@ def album_cache(blob):
         return None
 
 
-@dataclass
-class Job:
-    message: object
-    urls: list[str]
-    delete_original: bool
-
-    @property
-    def key(self):
-        return self.message.chat_id, self.message.message_id
-
-
-@dataclass
-class MusicJob:
-    message: object
-    url: str
-    author: str
-
-    @property
-    def key(self):
-        # Keep music tasks distinct from incoming messages in the same shared queue.
-        return self.message.chat_id, -self.message.message_id
+def invalid_file(exc):
+    detail = str(exc).lower().replace('_', ' ')
+    return 'file id' in detail or 'file reference' in detail
 
 
 class ReelsBot:
@@ -132,7 +122,9 @@ class ReelsBot:
         self.active = set()
         self.render_retry_at = {}
         self.workers = []
-        self.reaction_lock = asyncio.Lock()
+        self.editing = set()
+        self.edited = set()
+        self.recovered = []
         self.bridge = None
         self.bridge_task = None
         self.uploader = None
@@ -193,11 +185,11 @@ class ReelsBot:
             await update.effective_message.reply_text('Мост ВК выключен. Нужны VK_GROUP_TOKEN, VK_GROUP_ID и VK_ALLOWED_USER_IDS в .env.')
             return
         message = update.effective_message
-        topic = message.message_thread_id or 0
-        code = self.bridge.store.code(message.chat_id, topic)
+        thread = topic(message) or 0
+        code = self.bridge.store.code(message.chat_id, thread)
         try:
             await context.bot.send_message(chat_id=update.effective_user.id,
-                text=f'Связь ВК → Telegram: чат {message.chat_id}, тема {topic or "основная"}.\n'
+                text=f'Связь ВК → Telegram: чат {message.chat_id}, тема {thread or "основная"}.\n'
                      f'В течение 10 минут отправь боту в нужной беседе ВК:\n/tg_bind {code}\n'
                      'Код одноразовый. Команду в ВК примем только от разрешённых VK_ALLOWED_USER_IDS.')
         except TelegramError:
@@ -212,17 +204,17 @@ class ReelsBot:
             await update.effective_message.reply_text('Мост ВК выключен.')
             return
         message = update.effective_message
-        topic = message.message_thread_id or 0
+        thread = topic(message) or 0
         if context.args == ['off']:
-            self.bridge.store.unlink(message.chat_id, topic)
+            self.bridge.store.unlink(message.chat_id, thread)
             await message.reply_text('Связи ВК с этим чатом/темой удалены; ожидающие задания отменятся. Уже отправляемое видео может успеть прийти.')
             return
         peers = [str(row[0]) for row in self.store.db.execute(
             'SELECT peer FROM vk_routes WHERE group_id=? AND chat=? AND topic=?',
-            (self.bridge.config.group, message.chat_id, topic))]
+            (self.bridge.config.group, message.chat_id, thread))]
         uncertain = self.store.db.execute("SELECT count(*) FROM vk_jobs WHERE group_id=? AND chat=? AND topic=? AND status='uncertain'",
-                                          (self.bridge.config.group, message.chat_id, topic)).fetchone()[0]
-        await message.reply_text(f'Чат Telegram: {message.chat_id}; тема: {topic}.\n'
+                                          (self.bridge.config.group, message.chat_id, thread)).fetchone()[0]
+        await message.reply_text(f'Чат Telegram: {message.chat_id}; тема: {thread}.\n'
             f'ВК подключён: {"да" if self.bridge.ready else "нет"}.\n'
             f'Источники ВК: {", ".join(peers) or "нет"}.\n'
             f'Доставок без подтверждения: {uncertain} (проверь чат перед повтором).\n'
@@ -257,13 +249,23 @@ class ReelsBot:
                                  if enabled else 'Удаление выключено. Сообщения остаются на месте.')
 
     async def receive(self, update, context):
-        # Edits and channel posts are intentionally excluded.
+        # Edits only revoke deletion; never download a second time.
+        edited = getattr(update, 'edited_message', None)
+        if edited:
+            key = edited.chat_id, edited.message_id
+            if key in self.pending:
+                self.edited.add(key)
+            return
         message = update.message
         if not message or not self.allowed(update):
             return
         text = message.text or message.caption or ''
         entities = message.entities or message.caption_entities or ()
-        urls = extract_urls(text, [e.url for e in entities if e.type == 'text_link' and e.url])
+        extra = [e.url for e in entities if e.type == 'text_link' and e.url]
+        if hasattr(message, 'parse_entity'):
+            parse = message.parse_entity if message.text else message.parse_caption_entity
+            extra.extend(parse(e) for e in entities if e.type == 'url')
+        urls = extract_urls(text, extra)
         if not urls:
             return
         if len(urls) > 3:
@@ -274,23 +276,92 @@ class ReelsBot:
             return
         if all(self.store.was_sent(*key, url) for url in urls):
             return
-        if self.queue.full():
+        job = Job(message, urls, bool(message.text and only_links(text, entities)
+                                      and self.store.auto_delete(message.chat_id)))
+        if self.queue.full() or not enqueue(self.store.db, job):
             await message.reply_text('Очередь заполнена. Пришли ссылку чуть позже.')
             return
         self.pending.add(key)
-        self.queue.put_nowait(Job(message, urls, bool(message.text and only_links(text)
-                                 and self.store.auto_delete(message.chat_id))))
+        self.queue.put_nowait(job)
+
+    @contextmanager
+    def sending(self, chat, source, url):
+        key = chat, source, url
+        if self.store.sent_kind(*key) == 'unconfirmed':
+            raise DownloadError(UNCONFIRMED)
+        self.store.mark_sent(*key, 'unconfirmed')
+        try:
+            yield
+        except (BadRequest, EndPointNotFound, Forbidden, RetryAfter):
+            self.store.clear_unconfirmed(*key)
+            raise
+        # All other failures (including cancellation or a malformed response)
+        # may have happened after delivery. Keep the durable guard.
+
+    def confirm(self, message, mid, url, author, files, kind, *, music=False, manual=False):
+        """Commit delivery before optional cache I/O. Replay only the index on restart."""
+        chat, source = message.chat_id, message.message_id
+        if type(mid) is not int or mid <= 0:
+            raise DownloadError(UNCONFIRMED)
+        data = snapshot(message, author)
+        if manual:
+            data.update(uid=None, username=None)
+        data.update(url=url, files=files, source=source, manual=manual, published=int(time.time()))
+        db = self.store.db
+        index = chat in self.publications.chats and files and all(f.get('file_id') for f in files)
+        with db:
+            db.execute('INSERT OR IGNORE INTO videos VALUES (?,?)', (chat, mid))
+            if manual:
+                db.execute('UPDATE music_actions SET result=? WHERE chat=? AND message=?', (mid, chat, source))
+                db.execute('INSERT OR REPLACE INTO keyboard_updates VALUES (?,?,?)',
+                           (chat, source, time.time_ns()))
+            if music:
+                db.execute('INSERT OR IGNORE INTO music_actions VALUES (?,?,?,?,NULL)', (chat, mid, url, author))
+            db.execute('INSERT OR REPLACE INTO sent VALUES (?,?,?,?)',
+                       (chat, -source if manual else source, url, kind))
+            if index:
+                db.execute('INSERT OR REPLACE INTO tg_receipts VALUES (?,?,?)', (chat, mid, json.dumps(data)))
+        if index:
+            self.index_receipt(chat, mid, data)
+        elif chat in self.publications.chats:
+            LOG.warning('Missing Telegram attachment IDs; publication skipped')
+
+    def index_receipt(self, chat, mid, data):
+        msg = restore_message(chat, data['source'], data)
+        if self.publications.save(msg, mid, data['url'], data['author'], data['files'],
+                                  manual=data['manual'], published=data.get('published')):
+            with self.store.db:
+                self.store.db.execute('DELETE FROM tg_receipts WHERE chat=? AND message=?', (chat, mid))
+
+    async def send_single(self, bot, message, url, author, media, kind, *, music=False,
+                          music_video=False, manual=False):
+        source = -message.message_id if manual else message.message_id
+        try:
+            with self.sending(message.chat_id, source, url):
+                sent = await self.send_media(bot, message, media, kind, author, music, music_video)
+        except BadRequest:
+            raise
+        except NetworkError:
+            raise DownloadError(UNCONFIRMED) from None
+        item = attachment(sent, kind)
+        if not item.get('file_id'):
+            raise DownloadError(UNCONFIRMED)
+        self.confirm(message, getattr(sent, 'message_id', None), url, author, [item],
+                     'music' if music_video else kind, music=music, manual=manual)
+        return sent
 
     async def process(self, job, bot):
         message = job.message
         chat = message.chat_id
         has_photo = False
-        author = (message.sender_chat.title if message.sender_chat else
-                  message.from_user.full_name if message.from_user else 'Участник')[:100]
+        author = author_name(message)
+        uncertain = False
         for url in job.urls:
+            deadline = asyncio.get_running_loop().time() + 180
             previous_kind = self.store.sent_kind(chat, message.message_id, url)
             if previous_kind == 'unconfirmed':
-                raise DownloadError(UNCONFIRMED)
+                uncertain = True
+                continue
             if previous_kind:
                 has_photo |= previous_kind in ('photo', 'album', 'rich', 'music')
                 continue
@@ -302,61 +373,75 @@ class ReelsBot:
                     try:
                         await self.send_album(bot, message, url, author, cached=data)
                     except BadRequest as exc:
-                        if not any(term in str(exc).lower() for term in ('file identifier', 'file_id', 'file reference')):
+                        if not invalid_file(exc):
                             raise
                     else:
-                        self.store.mark_sent(chat, message.message_id, url, 'album')
                         has_photo = True
                         continue
                 self.store.forget_cached_media(chat, url)
                 cached = None
             sent = None
-            video_digest = None
             music = self.store.cached_music(chat, url) if cached and cached[1] == 'photo' else False
-            if music or not cached and self.store.cached_media(chat, url + '#music-video'):
-                if await self.auto_music(bot, message, url, author):
+            cached_video = not cached and self.store.cached_media(chat, url + '#music-video')
+            refresh_photo = music and not url.startswith('https://www.instagram.com/') and not self.render_delay(chat, url)
+            if music or cached_video:
+                if await self.auto_music(bot, message, url, author, deadline=deadline,
+                                         cache_only=bool(cached_video or refresh_photo)):
                     has_photo = True
                     continue
             if music is None:
                 cached, music = None, False
-            if cached:
+            if cached and not refresh_photo:
                 file_id, kind = cached
                 try:
-                    if large_video and kind == 'video':
-                        sent = await self.send_staged(bot, message, url, author, file_id)
-                    else:
-                        sent = await self.send_media(bot, message, file_id, kind, author, music=music)
+                    sent = await self.send_single(bot, message, url, author, file_id, kind, music=music)
                 except BadRequest as exc:
-                    if not any(term in str(exc).lower() for term in
-                               ('file identifier', 'file_id', 'file reference')):
+                    if not invalid_file(exc):
                         raise
                     self.store.forget_cached_media(chat, url)
             if sent is None:
-                with TemporaryDirectory(prefix='reels-') as tmp:
-                    if large_video:
-                        media = await download(url, tmp, self.cookies, large_video=True)
-                    else:
-                        media = await download(url, tmp, self.cookies)
+                with workspace() as tmp:
+                    try:
+                        async with asyncio.timeout_at(deadline):
+                            if large_video:
+                                media = await download(url, tmp, self.cookies, large_video=True)
+                            else:
+                                media = await download(url, tmp, self.cookies)
+                    except (TimeoutError, DownloadError) as exc:
+                        if refresh_photo:
+                            # The one TikTok extraction failed. Keep the known
+                            # photo and its retry button without another fetch.
+                            try:
+                                await self.send_single(bot, message, url, author, cached[0], 'photo', music=True)
+                            except BadRequest as error:
+                                if invalid_file(error):
+                                    self.store.forget_cached_media(chat, url)
+                                raise
+                            has_photo = True
+                            continue
+                        if isinstance(exc, DownloadError):
+                            raise
+                        raise DownloadError('Превышено время обработки ссылки. Исходное сообщение не удалено.') from None
                     if media.name == 'album.json':
                         await self.send_album(bot, message, url, author, manifest=media)
-                        self.store.mark_sent(chat, message.message_id, url, 'album')
                         has_photo = True
                         continue
                     kind = 'photo' if media.suffix in ('.jpg', '.png') else 'video'
+                    attempted = music and not refresh_photo
                     music = kind == 'photo' and photo_has_music(media)
-                    if music and await self.auto_music(bot, message, url, author, media):
+                    if music and not attempted and await self.auto_music(bot, message, url, author, media, deadline=deadline):
                         has_photo = True
                         continue
                     if large_video and kind == 'video' and media.stat().st_size > MAX_BYTES:
                         staged = await self.uploader.upload(media)
-                        sent = await self.send_staged(bot, message, url, author, staged)
+                        sent = await self.send_single(bot, message, url, author, staged, kind)
                     else:
                         with media.open('rb') as stream:
                             # Passing a plain file handle makes PTB read the entire file into RAM.
                             upload = InputFile(stream, filename=media.name, read_file_handle=False)
-                            sent = await self.send_media(bot, message, upload, kind, author, music=music)
+                            sent = await self.send_single(bot, message, url, author, upload, kind, music=music)
                     if kind == 'video':
-                        video_digest = await self.cache_upload(chat, attachment(sent, kind), media, digest=True)
+                        await self.cache_upload(chat, attachment(sent, kind), media, digest=True)
                 if kind == 'photo':
                     photos = getattr(sent, 'photo', ())
                     file_id = photos[-1].file_id if photos else None
@@ -365,45 +450,27 @@ class ReelsBot:
                     file_id = video.file_id if video else None
                 if file_id:
                     self.store.cache_media(chat, url, file_id, kind, music=music)
-            self.store.register(chat, sent.message_id)
-            if music:
-                self.store.register_music(chat, sent.message_id, url, author)
-            self.store.mark_sent(chat, message.message_id, url, kind)
-            self.publications.save(message, sent.message_id, url, author, [attachment(sent, kind)],
-                                   video_digest=video_digest)
             has_photo |= kind == 'photo'
+        if uncertain:
+            raise DownloadError(UNCONFIRMED)
         # Recheck setting: an admin can disable deletion while a job is running.
         # A photo/cover is not a replacement for a post with music or a carousel.
-        if job.delete_original and not has_photo and self.store.auto_delete(chat):
+        if job.delete_original and job.key not in self.edited and not has_photo and self.store.auto_delete(chat):
             try:
                 await message.delete()
             except TelegramError:
                 await message.reply_text('Видео отправлено, но удалить ссылку не получилось. Проверь право бота на удаление сообщений.')
-
-    async def send_staged(self, bot, message, url, author, file_id):
-        key = message.chat_id, message.message_id, url
-        # A timeout or restart during the only chat send must not cause another
-        # send (or source deletion) on replay of the same update.
-        self.store.mark_sent(*key, 'unconfirmed')
-        try:
-            sent = await self.send_media(bot, message, file_id, 'video', author)
-        except (BadRequest, Forbidden, RetryAfter):
-            self.store.clear_unconfirmed(*key)
-            raise
-        except TelegramError:
-            raise DownloadError(UNCONFIRMED) from None
-        if not getattr(sent, 'message_id', None) or not getattr(getattr(sent, 'video', None), 'file_id', None):
-            raise DownloadError(UNCONFIRMED)
-        self.store.mark_sent(*key, 'video')
-        return sent
 
     async def cache_upload(self, chat, item, path, *, digest=False):
         if item['kind'] != 'video' or chat not in self.publications.chats:
             return
         cache = os.getenv('VIDIK_ENABLED') == 'true' and bool(os.getenv('VIDIK_CACHE_DIR'))
         if cache or digest:
-            return await asyncio.to_thread(seed_video, item.get('file_id'), item.get('file_size'), path,
-                                           cache=cache, digest=digest)
+            sha = await asyncio.to_thread(seed_video, item.get('file_id'), item.get('file_size'), path,
+                                          cache=cache, digest=digest)
+            if sha:
+                with self.store.db:
+                    self.publications.remember_video(chat, fingerprint([item], 'file_id'), sha)
 
     async def send_rich(self, bot, message, url, author, data, *, cached=False):
         # PTB 22.8 supports new Bot API endpoints via do_api_request. Nested
@@ -431,12 +498,12 @@ class ReelsBot:
             elif data['audio_status'] == 'failed':
                 blocks.append({'type': 'paragraph', 'text': 'Музыку загрузить не удалось.'})
             params['rich_message'] = {'blocks': blocks}
-            result = await bot.do_api_request('sendRichMessage', api_kwargs=params,
-                                              read_timeout=90, write_timeout=90)
+            with self.sending(message.chat_id, message.message_id, url):
+                result = await bot.do_api_request('sendRichMessage', api_kwargs=params,
+                                                  read_timeout=90, write_timeout=90)
         mid = result.get('message_id') if isinstance(result, dict) else None
         if type(mid) is not int or mid <= 0:
             raise DownloadError('Telegram не подтвердил отправку альбома. Проверь чат перед повтором.')
-        self.store.register(message.chat_id, mid)
         try:
             files = rich_files(result)
         except (KeyError, TypeError, AttributeError):
@@ -449,7 +516,7 @@ class ReelsBot:
             files = [*data['items']] if cached else []
             if cached and data['audio']:
                 files.append({'kind': 'audio', 'file_id': data['audio']})
-        self.publications.save(message, mid, url, author, files)
+        self.confirm(message, mid, url, author, files, 'album')
         if not cached:
             for item, (path, _) in zip(files, data['items']):
                 await self.cache_upload(message.chat_id, item, path)
@@ -467,7 +534,7 @@ class ReelsBot:
                 await self.send_rich(bot, message, url, author, data, cached=bool(cached))
                 return
             except (BadRequest, EndPointNotFound) as exc:
-                if cached and any(s in str(exc).lower() for s in ('file identifier', 'file_id', 'file reference')):
+                if cached and invalid_file(exc):
                     raise
                 LOG.warning('Rich message rejected, using regular album')
         items = data['items']
@@ -497,14 +564,15 @@ class ReelsBot:
                             options['caption'] = f'Принёс: {author}\nАльбом · {len(items)} вложений'
                         media.append(InputMediaVideo(supports_streaming=True, **options) if kind == 'video'
                                      else InputMediaPhoto(**options))
-                    sent = await bot.send_media_group(chat_id=chat, media=media,
-                        message_thread_id=message.message_thread_id, read_timeout=90, write_timeout=90)
-                if len(sent) != count:
+                    with self.sending(chat, source, url):
+                        sent = await bot.send_media_group(chat_id=chat, media=media,
+                            message_thread_id=topic(message), read_timeout=90, write_timeout=90)
+                if len(sent) != count or not all(result.message_id > 0 for result in sent):
                     raise DownloadError('Telegram не подтвердил все вложения альбома. Исходное сообщение остаётся.')
                 first, saved = sent[0].message_id, []
                 for result, item in zip(sent, items[offset:offset + count]):
                     kind = item['kind'] if cached else item[1]
-                    saved.append(attachment(result, kind))
+                    saved.append(dict(attachment(result, kind), origin=result.message_id))
                 self.store.mark_album_part(chat, source, url, offset, first, saved)
                 if not cached:
                     for item, (path, _) in zip(saved, items[offset:offset+count]):
@@ -523,15 +591,21 @@ class ReelsBot:
                 with ExitStack() as stack:
                     audio = data['audio'] if cached else InputFile(
                         stack.enter_context(data['audio'].open('rb')), filename='album-audio.m4a', read_file_handle=False)
-                    sent = await bot.send_audio(chat_id=chat, audio=audio, title='Музыка к альбому',
-                        caption=f'Музыка к альбому · фрагмент до 30 секунд\nПринёс: {author}',
-                        message_thread_id=message.message_thread_id,
-                        reply_parameters=ReplyParameters(anchor, allow_sending_without_reply=True),
-                        read_timeout=90, write_timeout=90)
+                    with self.sending(chat, source, url):
+                        sent = await bot.send_audio(chat_id=chat, audio=audio, title='Музыка к альбому',
+                            caption=f'Музыка к альбому · фрагмент до 30 секунд\nПринёс: {author}',
+                            message_thread_id=topic(message),
+                            reply_parameters=ReplyParameters(anchor, allow_sending_without_reply=True),
+                            read_timeout=90, write_timeout=90)
+                if not getattr(sent, 'message_id', None):
+                    raise DownloadError(UNCONFIRMED)
                 audio_id = sent.audio.file_id if getattr(sent, 'audio', None) else None
-                self.store.mark_album_part(chat, source, url, -1, sent.message_id, [attachment(sent, 'audio')])
+                self.store.mark_album_part(chat, source, url, -1, sent.message_id,
+                                           [dict(attachment(sent, 'audio'), origin=sent.message_id)])
                 audio_status = 'ready'
             except TelegramError as exc:
+                if self.store.sent_kind(chat, source, url) == 'unconfirmed':
+                    raise
                 LOG.warning('Album audio send failed: %s', type(exc).__name__)
                 self.store.mark_album_part(chat, source, url, -1, 0)
                 audio_status = 'failed'
@@ -540,18 +614,21 @@ class ReelsBot:
             notice = ('Музыка — отдельным сообщением.' if audio_status == 'ready' else
                       'Музыку получить или отправить не удалось.' if audio_status == 'failed' else 'Музыка не найдена.')
             # sendMediaGroup has no inline keyboard: reactions belong to this one album summary.
-            summary = await bot.send_message(chat_id=chat,
-                text=f'Альбом · {len(items)} вложений\nПринёс: {author}\n{notice}\nИсходная ссылка остаётся.',
-                reply_markup=keyboard(), message_thread_id=message.message_thread_id,
-                reply_parameters=ReplyParameters(anchor, allow_sending_without_reply=True))
-            self.store.register(chat, summary.message_id)
+            with self.sending(chat, source, url):
+                summary = await bot.send_message(chat_id=chat,
+                    text=f'Альбом · {len(items)} вложений\nПринёс: {author}\n{notice}\nИсходная ссылка остаётся.',
+                    reply_markup=keyboard(), message_thread_id=topic(message),
+                    reply_parameters=ReplyParameters(anchor, allow_sending_without_reply=True))
+            if not getattr(summary, 'message_id', None):
+                raise DownloadError(UNCONFIRMED)
             self.store.mark_album_part(chat, source, url, -2, summary.message_id)
         mid = self.store.album_part(chat, source, url, -2)[0]
         audio_files = self.store.album_part(chat, source, url, -1)[1] if audio_id else []
-        self.publications.save(message, mid, url, author, files + audio_files)
+        self.confirm(message, mid, url, author, files + audio_files, 'album')
         cacheable_audio = audio_status == 'none' or audio_status == 'ready' and bool(audio_id)
         if cacheable_audio and len(files) == len(items) and all(item['file_id'] for item in files):
-            self.store.cache_media(chat, url, json.dumps({'items': files, 'audio': audio_id}), 'album')
+            slides = [{k: v for k, v in item.items() if k != 'origin'} for item in files]
+            self.store.cache_media(chat, url, json.dumps({'items': slides, 'audio': audio_id}), 'album')
         elif audio_status == 'failed':
             # Do not permanently hide a transient audio failure behind a successful album cache.
             self.store.forget_cached_media(chat, url)
@@ -559,7 +636,7 @@ class ReelsBot:
     async def send_media(self, bot, message, media, kind, author, music=False, music_video=False):
         options = dict(chat_id=message.chat_id, caption=f'Принёс: {author}',
                        reply_markup=keyboard(music=music),
-                       message_thread_id=message.message_thread_id if getattr(message, 'is_topic_message', False) else None,
+                       message_thread_id=topic(message),
                        read_timeout=90, write_timeout=90)
         if kind == 'photo':
             options['caption'] += '\nФото без музыки. Оригинал — по исходной ссылке.'
@@ -596,7 +673,10 @@ class ReelsBot:
         if job.key in self.pending:
             await query.answer('Видео уже в очереди или собирается.')
             return
-        if self.queue.full():
+        if self.store.sent_kind(*job.key, job.url) == 'unconfirmed':
+            await query.answer(UNCONFIRMED, show_alert=True)
+            return
+        if self.queue.full() or not enqueue(self.store.db, job):
             await query.answer('Очередь заполнена. Попробуй чуть позже.', show_alert=True)
             return
         self.pending.add(job.key)
@@ -609,50 +689,50 @@ class ReelsBot:
         action = self.store.music_action(chat, source)
         if not action or action[2] is not None:
             return
-        sent, _ = await self.music_video(bot, message, job.url, job.author)
-        self.store.finish_music(chat, source, sent.message_id)
-        # Keep photo votes intact, and prevent a concurrent vote from restoring the button.
-        async with self.reaction_lock:
-            try:
-                await bot.edit_message_reply_markup(chat_id=chat, message_id=source,
-                    reply_markup=keyboard(self.store.counts(chat, source)))
-            except TelegramError:
-                LOG.warning('Could not remove completed music button')
+        if self.store.sent_kind(*job.key, job.url) == 'unconfirmed':
+            raise DownloadError(UNCONFIRMED)
+        await self.music_video(bot, message, job.url, job.author, manual=True)
+        await self.edit_keyboard(chat, source, bot.edit_message_reply_markup)
 
-    async def auto_music(self, bot, message, url, author, photo=None):
+    async def auto_music(self, bot, message, url, author, photo=None, *, deadline=None, cache_only=False):
         try:
-            sent, video_digest = await self.music_video(bot, message, url, author, photo, index=True)
+            await self.music_video(bot, message, url, author, photo, deadline=deadline, cache_only=cache_only)
         except DownloadError:
+            if self.store.sent_kind(message.chat_id, message.message_id, url) == 'unconfirmed':
+                raise
             return False
-        self.store.register(message.chat_id, sent.message_id)
-        self.store.mark_sent(message.chat_id, message.message_id, url, 'music')
-        self.publications.save(message, sent.message_id, url, author, [attachment(sent, 'video')],
-                               video_digest=video_digest)
         return True
 
-    async def music_video(self, bot, message, url, author, photo=None, *, index=False):
+    async def music_video(self, bot, message, url, author, photo=None, *, manual=False, deadline=None, cache_only=False):
         chat = message.chat_id
         cache_key = url + '#music-video'
         cached = self.store.cached_media(chat, cache_key)
         sent = None
-        video_digest = None
         if cached:
             try:
-                sent = await self.send_media(bot, message, cached[0], 'video', author, music_video=True)
+                sent = await self.send_single(bot, message, url, author, cached[0], 'video',
+                                              music_video=True, manual=manual)
             except BadRequest as exc:
-                if not any(term in str(exc).lower() for term in ('file identifier', 'file_id', 'file reference')):
+                if not invalid_file(exc):
                     raise
                 self.store.forget_cached_media(chat, cache_key)
         if sent is None:
+            if cache_only:
+                raise DownloadError('Нужно обновить исходное фото.')
             # Also check automatic attempts and jobs queued before the timeout.
             if delay := self.render_delay(chat, url):
                 raise DownloadError(delay)
-            with TemporaryDirectory(prefix='reels-music-') as tmp:
+            with workspace() as tmp:
                 try:
-                    if photo and (photo.parent / 'audio.bin').is_file():
-                        video = await render_files(photo, photo.parent / 'audio.bin', photo.parent / 'music.json')
-                    else:
-                        video = await render_music(url, tmp, self.cookies)
+                    async with asyncio.timeout_at(deadline):
+                        if photo and (photo.parent / 'audio.bin').is_file():
+                            video = await render_files(photo, photo.parent / 'audio.bin', photo.parent / 'music.json')
+                        elif photo and not url.startswith('https://www.instagram.com/'):
+                            raise DownloadError('TikTok не предоставил доступный звук.')
+                        else:
+                            video = await render_music(url, tmp, self.cookies)
+                except TimeoutError:
+                    raise DownloadError('Превышено время обработки ссылки. Фото остаётся в чате.') from None
                 except RenderTimeout:
                     now = time.monotonic()
                     self.render_retry_at = {k: t for k, t in self.render_retry_at.items() if t > now}
@@ -660,17 +740,19 @@ class ReelsBot:
                     raise DownloadError(self.render_delay(chat, url)) from None
                 with video.open('rb') as stream:
                     upload = InputFile(stream, filename='photo-music.mp4', read_file_handle=False)
-                    sent = await self.send_media(bot, message, upload, 'video', author, music_video=True)
-                video_digest = await self.cache_upload(chat, attachment(sent, 'video'), video, digest=index)
+                    sent = await self.send_single(bot, message, url, author, upload, 'video',
+                                                  music_video=True, manual=manual)
+                await self.cache_upload(chat, attachment(sent, 'video'), video, digest=True)
             if getattr(sent, 'video', None):
                 self.store.cache_media(chat, cache_key, sent.video.file_id, 'video')
-        return sent, video_digest
+        return sent
 
     async def worker(self, app):
         while True:
             job = await self.queue.get()
             key = job.key
             self.active.add(key)
+            interrupted = False
             try:
                 if isinstance(job, VKJob):
                     await self.bridge.process(job, app.bot)
@@ -679,21 +761,70 @@ class ReelsBot:
                 else:
                     await self.process(job, app.bot)
             except asyncio.CancelledError:
+                interrupted = True
                 raise
             except Exception as exc:
                 # Avoid logging tokens, signed media links or cookie contents.
                 LOG.warning('Job failed: %s', str(exc) if isinstance(exc, DownloadError) else type(exc).__name__)
                 text = str(exc) if isinstance(exc, DownloadError) else 'Не удалось отправить медиа. Исходное сообщение не удалено; попробуй ещё раз.'
-                try:
-                    await job.message.reply_text(text)
-                except TelegramError:
-                    LOG.warning('Could not send failure notice')
+                if isinstance(job, VKJob):
+                    # Long Poll will refill from SQLite, with a delay on failure.
+                    self.bridge.pause()
+                else:
+                    if isinstance(exc, NetworkError) and not isinstance(exc, BadRequest):
+                        text = UNCONFIRMED
+                    try:
+                        if hasattr(job.message, 'reply_text'):
+                            await job.message.reply_text(text)
+                        else:
+                            await app.bot.send_message(chat_id=key[0], message_thread_id=topic(job.message), text=text)
+                    except Exception:
+                        LOG.warning('Could not send failure notice')
             finally:
                 self.active.discard(key)
                 self.pending.discard(key)
+                self.edited.discard(key)
                 self.queue.task_done()
-                if self.bridge:
-                    self.bridge.pump()
+                if not interrupted:
+                    if not isinstance(job, VKJob):
+                        try:
+                            with self.store.db:
+                                self.store.db.execute('DELETE FROM tg_jobs WHERE chat=? AND source=?', key)
+                        except sqlite3.Error:
+                            LOG.warning('Could not clear Telegram job')
+                    self.refill()
+
+    def refill(self):
+        while self.recovered and not self.queue.full():
+            self.queue.put_nowait(self.recovered.pop(0))
+        if self.bridge:
+            try:
+                self.bridge.pump()
+            except Exception:
+                self.bridge.pause()
+                LOG.warning('VK queue temporarily unavailable')
+
+    def recover(self):
+        db = self.store.db
+        for chat, mid, payload in db.execute('SELECT * FROM tg_receipts ORDER BY rowid'):
+            if chat in self.publications.chats:
+                try:
+                    self.index_receipt(chat, mid, json.loads(payload))
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    LOG.warning('Invalid Telegram receipt; index skipped')
+        for chat, source, payload in db.execute('SELECT * FROM tg_jobs ORDER BY rowid').fetchall():
+            try:
+                if self.allowed_chats and chat not in self.allowed_chats:
+                    raise ValueError
+                job = restore_job(chat, source, payload)
+            except (ValueError, KeyError, TypeError):
+                with db:
+                    db.execute('DELETE FROM tg_jobs WHERE chat=? AND source=?', (chat, source))
+                LOG.warning('Removed invalid or disallowed pending Telegram job')
+                continue
+            self.pending.add(job.key)
+            self.recovered.append(job)
+        self.refill()
 
     async def react(self, update, context):
         query = update.callback_query
@@ -702,39 +833,64 @@ class ReelsBot:
                 await query.answer()
             return
         await query.answer()
-        async with self.reaction_lock:
-            counts = self.store.toggle_vote(query.message.chat.id, query.message.message_id,
-                                            query.from_user.id, int(query.data.split(':')[1]))
-            if counts is None:
-                return
-            self.publications.participant(query.message.chat.id, query.from_user)
+        chat, mid = query.message.chat.id, query.message.message_id
+        if self.store.toggle_vote(chat, mid, query.from_user.id, int(query.data.split(':')[1])) is None:
+            return
+        self.publications.participant(chat, query.from_user)
+
+        async def edit(**kwargs):
+            await query.edit_message_reply_markup(reply_markup=kwargs['reply_markup'])
+        await self.edit_keyboard(chat, mid, edit)
+
+    async def edit_keyboard(self, chat, mid, edit):
+        key = chat, mid
+        if key in self.editing:
+            return  # The later revision stays queued.
+        db = self.store.db
+        row = db.execute('''SELECT revision,coalesce(retry_at,0) FROM keyboard_updates
+            LEFT JOIN keyboard_retry USING(chat,message) WHERE chat=? AND message=?''', key).fetchone()
+        if row and row[1] and row[1] > time.time():
+            return
+        action = self.store.music_action(*key)
+        markup = keyboard(self.store.counts(*key), music=bool(action and action[2] is None))
+        self.editing.add(key)
+        try:
             try:
-                action = self.store.music_action(query.message.chat.id, query.message.message_id)
-                await query.edit_message_reply_markup(reply_markup=keyboard(counts, music=bool(action and action[2] is None)))
-            except BadRequest as exc:
-                if 'message is not modified' not in str(exc).lower():
-                    raise
+                await edit(chat_id=chat, message_id=mid, reply_markup=markup)
+            except (BadRequest, Forbidden):
+                pass  # Already current, inaccessible or not editable.
+            except TelegramError as exc:
+                if row:
+                    delay = exc.retry_after if isinstance(exc, RetryAfter) else 5
+                    if hasattr(delay, 'total_seconds'):
+                        delay = delay.total_seconds()
+                    with db:
+                        db.execute('INSERT OR REPLACE INTO keyboard_retry VALUES (?,?,?)',
+                                   (*key, time.time() + max(1, delay)))
+                LOG.warning('Reaction edit deferred: %s', type(exc).__name__)
+                return
+            if row:
+                with db:
+                    db.execute('DELETE FROM keyboard_updates WHERE chat=? AND message=? AND revision=?',
+                               (*key, row[0]))
+                    db.execute('DELETE FROM keyboard_retry WHERE chat=? AND message=?', key)
+        finally:
+            self.editing.discard(key)
 
     async def sync_keyboard(self, bot):
         # Coalesce web votes; serialize edits with Telegram callbacks. A later
         # revision arriving during the network request must remain queued.
         db = self.store.db
-        chats = tuple(self.publications.chats)
-        row = db.execute(f'''SELECT chat,message,revision FROM keyboard_updates
-            WHERE chat IN ({','.join('?' for _ in chats)}) ORDER BY rowid LIMIT 1''', chats).fetchone()
-        if not row:
-            return
-        chat, mid, revision = row
-        async with self.reaction_lock:
-            action = self.store.music_action(chat, mid)
-            markup = keyboard(self.store.counts(chat, mid), music=bool(action and action[2] is None))
-            try:
-                await bot.edit_message_reply_markup(chat_id=chat, message_id=mid, reply_markup=markup)
-            except BadRequest:
-                # Already current or no longer editable.
-                pass
-            with db:
-                db.execute('DELETE FROM keyboard_updates WHERE chat=? AND message=? AND revision=?', row)
+        chats = tuple(self.allowed_chats)
+        allowed = f"chat IN ({','.join('?' for _ in chats)})" if chats else '1'
+        rows = db.execute(f'''SELECT chat,message FROM keyboard_updates u
+            LEFT JOIN keyboard_retry USING(chat,message)
+            WHERE {allowed} AND coalesce(retry_at,0)<=?
+            ORDER BY u.rowid LIMIT 5''', (*chats, time.time())).fetchall()
+        for chat, mid in rows:
+            if (chat, mid) not in self.editing:
+                await self.edit_keyboard(chat, mid, bot.edit_message_reply_markup)
+                return
 
     async def index_cached_videos(self):
         disk = Disk.configured()
@@ -750,7 +906,7 @@ class ReelsBot:
                         self.publications.remember_video(chat, exact, digest)
 
     async def keyboard_worker(self, bot):
-        if os.getenv('VIDIK_ENABLED') == 'true':
+        if self.publications.chats and os.getenv('VIDIK_ENABLED') == 'true':
             try:
                 await self.index_cached_videos()
             except (OSError, ValueError, sqlite3.Error):
@@ -784,18 +940,19 @@ class ReelsBot:
                     LOG.warning('Could not check Vidik deliveries: %s', type(exc).__name__)
 
     async def initialize(self, app):
+        await asyncio.to_thread(reclaim)
         await app.bot.set_my_commands([BotCommand('start', 'Как пользоваться'),
                                        BotCommand('status', 'Состояние бота'),
                                        BotCommand('autodelete', 'Удаление ссылок: on или off'),
                                        BotCommand('vk_link', 'Привязать ВК к этому чату (админ)'),
                                        BotCommand('vk_links', 'Связи ВК с этим чатом (админ)')])
-        self.workers = [asyncio.create_task(self.worker(app))]
+        self.recover()
+        self.workers = [asyncio.create_task(self.worker(app), name='media'),
+                        asyncio.create_task(self.keyboard_worker(app.bot), name='keyboards')]
         if self.publications.chats:
-            self.workers.append(asyncio.create_task(self.keyboard_worker(app.bot)))
             if self.uploader and os.getenv('VIDIK_ENABLED') == 'true':
                 self.workers.append(asyncio.create_task(self.delivery_worker(app.bot)))
         if self.bridge:
-            self.bridge.pump()
             self.bridge_task = asyncio.create_task(self.bridge.run())
         LOG.info('Bot started: workers=1 queue=%s', self.queue.maxsize)
         if self.cookies and not self.allowed_chats:
@@ -853,8 +1010,9 @@ def main():
            .pool_timeout(30)
            .connect_timeout(30).read_timeout(30)
            .get_updates_request(polling)
-           .rate_limiter(AIORateLimiter(max_retries=2)).media_write_timeout(90)
+            .rate_limiter(BotRateLimiter(max_retries=0)).media_write_timeout(90)
            .post_init(service.initialize).post_stop(service.stop).build())
+    app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE, service.receive))
     app.add_handler(CommandHandler(['start', 'help'], service.start))
     app.add_handler(CommandHandler('status', service.status))
     app.add_handler(CommandHandler('autodelete', service.auto_delete))
@@ -862,7 +1020,8 @@ def main():
     app.add_handler(CommandHandler('vk_links', service.vk_links))
     app.add_handler(CallbackQueryHandler(service.react, pattern=r'^r:[0-3]$'))
     app.add_handler(CallbackQueryHandler(service.make_music, pattern=r'^music$'))
-    app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, service.receive))
+    app.add_handler(MessageHandler(filters.UpdateType.MESSAGE & (filters.TEXT | filters.CAPTION) &
+                                   ~filters.COMMAND, service.receive))
     app.add_error_handler(on_error)
-    app.run_polling(allowed_updates=['message', 'callback_query'], drop_pending_updates=False,
+    app.run_polling(allowed_updates=['message', 'edited_message', 'callback_query'], drop_pending_updates=False,
                     bootstrap_retries=3)

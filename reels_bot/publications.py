@@ -91,8 +91,11 @@ class Publications:
             CREATE TABLE IF NOT EXISTS participants(
                 chat INTEGER NOT NULL, user INTEGER NOT NULL, name TEXT NOT NULL, username TEXT,
                 PRIMARY KEY(chat,user));
-            CREATE TABLE IF NOT EXISTS keyboard_updates(
-                chat INTEGER, message INTEGER, revision INTEGER, PRIMARY KEY(chat,message));
+            CREATE TABLE IF NOT EXISTS album_origins(
+                publication INTEGER, position INTEGER, chat INTEGER, message INTEGER,
+                checked INTEGER NOT NULL DEFAULT 0, missing INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(publication,position), UNIQUE(chat,message));
+            CREATE INDEX IF NOT EXISTS album_check ON album_origins(chat,checked) WHERE missing<2;
             CREATE TABLE IF NOT EXISTS bookmarks(
                 user INTEGER, publication INTEGER, PRIMARY KEY(user,publication));
             CREATE TABLE IF NOT EXISTS playback(
@@ -105,18 +108,34 @@ class Publications:
                 chat INTEGER NOT NULL, exact TEXT NOT NULL, sha256 BLOB NOT NULL,
                 PRIMARY KEY(chat,exact));
             CREATE INDEX IF NOT EXISTS video_content ON video_hashes(chat,sha256);
-            -- Stable ID, date and vote key, but only expose a surviving delivery.
-            CREATE VIEW IF NOT EXISTS cards AS
-                SELECT p.id,p.chat,p.message,p.published,d.id delivery,d.message live_message,
-                       d.author,d.author_id,d.chat_title,d.platform,d.url,d.source
-                FROM publications p JOIN publications d ON d.id=(
-                    SELECT x.publication FROM deliveries x JOIN publications original ON original.id=x.publication
-                    WHERE x.card=p.id AND x.missing<2 ORDER BY original.published,x.publication LIMIT 1)
-                    AND d.chat=p.chat;
+            CREATE VIEW IF NOT EXISTS visible_files AS
+                SELECT a.*,o.message origin FROM attachments a
+                LEFT JOIN album_origins o USING(publication,position) WHERE coalesce(o.missing,0)<2;
         ''')
         with db:
             db.execute('DELETE FROM vidik_groups')
             db.executemany('INSERT INTO vidik_groups VALUES (?)', [(chat,) for chat in self.chats])
+            # Atomic replacement also upgrades databases with the old view.
+            db.execute('DROP VIEW IF EXISTS cards')
+            db.execute('''CREATE VIEW cards AS
+                SELECT p.id,p.chat,p.message,p.published,d.id delivery,
+                       coalesce((SELECT message FROM album_origins WHERE publication=d.id AND position=0),
+                                d.message) live_message,
+                       first.author,first.author_id,first.chat_title,d.platform,d.url,d.source
+                FROM publications p JOIN publications first ON first.id=(
+                    SELECT x.publication FROM deliveries x JOIN publications original ON original.id=x.publication
+                    WHERE x.card=p.id AND x.missing<2 ORDER BY original.published,x.publication LIMIT 1)
+                JOIN publications d ON d.id=CASE WHEN EXISTS (
+                    SELECT 1 FROM deliveries alt WHERE alt.card=p.id AND alt.missing<2 AND alt.publication<>first.id)
+                THEN (
+                    SELECT x.publication FROM deliveries x JOIN publications original ON original.id=x.publication
+                    WHERE x.card=p.id AND x.missing<2
+                    ORDER BY (SELECT count(*) FROM visible_files a WHERE a.publication=x.publication
+                              AND a.kind!='audio') DESC,
+                        EXISTS(SELECT 1 FROM visible_files a WHERE a.publication=x.publication AND a.kind='audio') DESC,
+                        EXISTS(SELECT 1 FROM visible_files a WHERE a.publication=x.publication AND a.kind='video') DESC,
+                        original.published,x.publication LIMIT 1) ELSE first.id END
+                AND d.chat=p.chat AND first.chat=p.chat''')
             # Also picks up messages written by an older bot during a rollback.
             for pid, chat, mid, url in db.execute('''SELECT id,chat,message,url FROM publications p
                     JOIN vidik_groups USING(chat) WHERE NOT EXISTS (
@@ -125,6 +144,20 @@ class Publications:
                 files = [legacy_file(k, fid) for k, fid in db.execute(
                     'SELECT kind,file_id FROM attachments WHERE publication=? ORDER BY position', (pid,))]
                 self.index(pid, chat, mid, url, files)
+            # Pre-journal manual videos have a known result ID, but not necessarily
+            # a recoverable file ID. Share their votes without guessing the media.
+            for chat, mid, result, root in db.execute('''SELECT m.chat,m.message,m.result,r.message
+                    FROM music_actions m JOIN deliveries d USING(chat,message)
+                    JOIN deliveries r ON r.publication=d.card JOIN vidik_groups g ON g.chat=m.chat
+                    WHERE m.result IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM deliveries v WHERE v.chat=m.chat AND v.message=m.result)
+                    AND EXISTS (SELECT 1 FROM votes WHERE chat=m.chat AND message=m.result)''').fetchall():
+                db.execute('UPDATE OR REPLACE votes SET message=? WHERE chat=? AND message=?', (root, chat, result))
+                db.execute('''INSERT OR REPLACE INTO keyboard_updates
+                    SELECT chat,message,? FROM deliveries WHERE card=(
+                    SELECT card FROM deliveries WHERE chat=? AND message=?) AND missing<2''',
+                           (time.time_ns(), chat, mid))
+                db.execute('INSERT OR REPLACE INTO keyboard_updates VALUES (?,?,?)', (chat, result, time.time_ns()))
 
     def index(self, pid, chat, mid, url, files, video_digest=None):
         """Called inside the same write transaction as the publication."""
@@ -194,25 +227,38 @@ class Publications:
         if db.execute('SELECT 1 FROM votes WHERE chat=? AND message=?', (chat, target)).fetchone():
             # A normal repost only needs its own fresh keyboard.
             db.execute('''INSERT OR REPLACE INTO keyboard_updates
-                SELECT chat,message,? FROM deliveries WHERE card=? AND missing<2 AND (? OR publication=?)''',
+                SELECT chat,message,? FROM keyboard_targets WHERE card=? AND missing<2 AND
+                (? OR message=(SELECT message FROM deliveries WHERE publication=?))''',
                 (time.time_ns(), card, changed or new is None or len(roots)>2, new))
 
     def due(self, chat):
         # Rotate even failed batches so one inaccessible message cannot stall a chat.
         now = int(time.time())
         with self.db:
-            ids = [mid for mid, in self.db.execute('''SELECT message FROM deliveries
-                WHERE chat=? AND checked<=? AND missing<2 AND message>0
-                ORDER BY checked,publication LIMIT 50''', (chat, now-300))]
+            ids = [mid for mid, _, _ in self.db.execute('''SELECT message,checked,publication FROM deliveries d
+                WHERE chat=? AND checked<=? AND missing<2 AND message>0 AND NOT EXISTS
+                (SELECT 1 FROM album_origins o WHERE o.publication=d.publication)
+                UNION ALL SELECT o.message,o.checked,o.publication FROM album_origins o
+                JOIN deliveries d USING(publication) WHERE o.chat=? AND o.checked<=? AND o.missing<2 AND d.missing<2
+                ORDER BY checked,publication LIMIT 50''', (chat, now-300, chat, now-300))]
             self.db.executemany('UPDATE deliveries SET checked=? WHERE chat=? AND message=?',
+                                [(now, chat, mid) for mid in ids])
+            self.db.executemany('UPDATE album_origins SET checked=? WHERE chat=? AND message=?',
                                 [(now, chat, mid) for mid in ids])
         return ids
 
     def record_checks(self, chat, results):
         with self.db:
-            self.db.executemany('''UPDATE deliveries SET missing=CASE WHEN ? THEN missing+1 ELSE 0 END
-                WHERE chat=? AND message=? AND missing<2''',
-                [(deleted, chat, mid) for mid, deleted in results.items()])
+            for table in ('deliveries', 'album_origins'):
+                self.db.executemany(f'''UPDATE {table} SET missing=CASE WHEN ? THEN missing+1 ELSE 0 END
+                    WHERE chat=? AND message=? AND missing<2''',
+                    [(deleted, chat, mid) for mid, deleted in results.items()])
+            # An incomplete fallback carousel must not be presented as complete.
+            # Losing only its optional audio leaves the slides available.
+            if any(results.values()):
+                self.db.execute('''UPDATE deliveries SET missing=2 WHERE publication IN (
+                    SELECT o.publication FROM album_origins o JOIN attachments a USING(publication,position)
+                    WHERE o.chat=? AND o.missing>=2 AND a.kind!='audio')''', (chat,))
 
     def participant(self, chat, user):
         if chat not in self.chats or not getattr(user, 'full_name', None):
@@ -224,14 +270,19 @@ class Publications:
         except sqlite3.Error:
             LOG.warning('Could not index participant')
 
-    def save(self, message, mid, url, author, files, *, video_digest=None):
+    def save(self, message, mid, url, author, files, *, video_digest=None, manual=False, published=None):
         chat = message.chat_id
         if chat not in self.chats:
             return
         if not files or not all(item.get('file_id') for item in files):
             LOG.warning('Missing Telegram attachment IDs; publication skipped')
             return
-        user = None if message.sender_chat else message.from_user
+        user = None if manual or message.sender_chat else message.from_user
+        uid = getattr(user, 'id', None)
+        if manual:
+            original = self.db.execute('SELECT author_id FROM publications WHERE chat=? AND message=?',
+                                       (chat, message.message_id)).fetchone()
+            uid = original[0] if original else None
         host = urlsplit(url).hostname or ''
         platform = 'youtube' if 'youtube' in host else 'tiktok' if 'tiktok' in host else 'instagram'
         try:
@@ -241,14 +292,17 @@ class Publications:
                     VALUES (?,?,?,?,?,?,?,?,?,?)''', (
                         chat, getattr(getattr(message, 'chat', None), 'title', None),
                         message.message_thread_id if getattr(message, 'is_topic_message', False) else None,
-                        mid, message.message_id, int(time.time()), getattr(user, 'id', None), author, platform, url))
+                        mid, message.message_id, published or int(time.time()), uid, author, platform, url))
                 if not row.rowcount:
-                    return
+                    return True
                 self.db.executemany('INSERT INTO attachments VALUES (?,?,?,?,?,?,?,?)',
                     [(row.lastrowid, i, item['kind'], item['file_id'], item.get('file_size'),
                       item.get('width'), item.get('height'), item.get('duration')) for i, item in enumerate(files)])
+                self.db.executemany('INSERT INTO album_origins(publication,position,chat,message) VALUES (?,?,?,?)',
+                    [(row.lastrowid, i, chat, item['origin']) for i, item in enumerate(files) if item.get('origin')])
                 self.index(row.lastrowid, chat, mid, url, files, video_digest)
             if getattr(user, 'id', None):
                 self.participant(chat, user)
+            return True
         except sqlite3.Error:
             LOG.warning('Could not index publication')

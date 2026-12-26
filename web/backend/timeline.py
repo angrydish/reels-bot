@@ -47,6 +47,12 @@ def page(db, chats, uid, sort, offset, days, cursor='', mt=False, disk=None):
         after = 'WHERE (bucket,ordering,id) > (?,?,?)'
         args = (*args, start, bucket, key, last)
         order, offset = 'bucket,ordering,id', 0
+    elif cursor:
+        _, value, last = cursor.split(':')
+        column = {'history':'watched', 'best':'score'}.get(sort)
+        after = f'WHERE (p.{column},p.id) < (?,?)' if column else 'WHERE p.id < ?'
+        args = (*args, int(value), int(last)) if column else (*args, int(last))
+        offset = 0
     limit = 1 if sort == 'random' else 20
     rows = db.execute(f'''SELECT * FROM (SELECT p.*, h.watched, b.user IS NOT NULL saved, count(v.user) score,
         max(CASE WHEN v.user=? THEN v.reaction ELSE -1 END) vote,
@@ -59,11 +65,11 @@ def page(db, chats, uid, sort, offset, days, cursor='', mt=False, disk=None):
     posts = []
     for row in rows[:limit]:
         pid = row['id']
-        media = db.execute('SELECT position,kind,file_size,file_id FROM attachments WHERE publication=? ORDER BY position',
+        media = db.execute('SELECT position,kind,file_size,file_id FROM visible_files WHERE publication=? ORDER BY position',
                            (row['delivery'],))
         files = [{'kind': m['kind'], 'src': f"/api/posts/{pid}/media/{m['position']}",
                   'large': (m['file_size'] or 0) > 20 * 1024**2 and not mt and not (
-                      disk and disk.limit and disk.path(m['file_id']).is_file())} for m in media]
+                       disk and disk.contains(m['file_id'], m['file_size']))} for m in media]
         chat = str(row['chat'])
         link = f"https://t.me/c/{chat[4:]}/{row['live_message']}" if chat.startswith('-100') else row['url']
         shares = db.execute('''SELECT count(*) FROM deliveries
@@ -91,6 +97,10 @@ def page(db, chats, uid, sort, offset, days, cursor='', mt=False, disk=None):
     if sort == 'personal' and len(rows) > limit:
         tail = rows[limit-1]
         next_cursor = f"{start}:{tail['bucket']}:{tail['ordering']}:{tail['id']}"
+    elif sort != 'random' and len(rows) > limit:
+        tail = rows[limit-1]
+        value = tail['watched'] if sort == 'history' else tail['score'] if sort == 'best' else 0
+        next_cursor = f"{sort}:{value}:{tail['id']}"
     return dict(posts=posts, chats=groups, unseen=unseen, cursor=next_cursor,
                 more=sort != 'random' and len(rows) > limit)
 

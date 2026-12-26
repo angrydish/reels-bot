@@ -4,7 +4,7 @@ import re
 import sqlite3
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 HOSTS = {'instagram.com', 'www.instagram.com', 'm.instagram.com',
          'kkinstagram.com', 'www.kkinstagram.com'}
@@ -27,6 +27,8 @@ CACHE_VERSION = 2  # Earlier Instagram caches may contain only the first carouse
 def media_cache_version(url, kind):
     # Refresh potentially cropped photos/derived videos without flushing normal
     # video caches or modifying historical sent/music-action records.
+    if kind in ('photo', 'album') and url.startswith('https://www.instagram.com/'):
+        return 4  # Older extractions may have cached an incomplete carousel or video cover.
     return 3 if kind in ('photo', 'album') or url.endswith('#music-video') else CACHE_VERSION
 
 
@@ -74,10 +76,23 @@ def extract_urls(text, hidden_urls=()):
     return result
 
 
-def only_links(text):
+def only_links(text, entities=None):
     """Никогда не удалять авторский текст, вложения и чужие ссылки."""
     matches = list(URL_PATTERN.finditer(text))
-    return bool(matches) and all(normalize_url(m[0]) for m in matches) and not URL_PATTERN.sub('', text).strip()
+    if not matches or URL_PATTERN.sub('', text).strip():
+        return False
+    for match in matches:
+        raw = match[0]
+        # A query may hide a second URL or a trailing comment from normalize_url.
+        if (not normalize_url(raw) or not re.fullmatch(r'[\w@./:?&=%+~-]+', raw, re.ASCII)
+                or ':' in raw.split('://', 1)[1] or '//' in unquote(urlsplit(raw).query)):
+            return False
+    if entities is not None:
+        # Above we only allow ASCII links. Telegram counts UTF-16 code units.
+        spans = {(len(text[:m.start()].encode('utf-16-le')) // 2, len(m[0])) for m in matches}
+        return (all(e.type == 'url' for e in entities)
+                and {(e.offset, e.length) for e in entities} == spans)
+    return True
 
 
 class Store:
@@ -91,6 +106,10 @@ class Store:
             CREATE TABLE IF NOT EXISTS videos(chat INTEGER, message INTEGER, PRIMARY KEY(chat,message));
             CREATE TABLE IF NOT EXISTS votes(chat INTEGER, message INTEGER, user INTEGER, reaction INTEGER,
                 PRIMARY KEY(chat,message,user));
+            CREATE TABLE IF NOT EXISTS keyboard_updates(
+                chat INTEGER, message INTEGER, revision INTEGER, PRIMARY KEY(chat,message));
+            CREATE TABLE IF NOT EXISTS keyboard_retry(
+                chat INTEGER, message INTEGER, retry_at REAL, PRIMARY KEY(chat,message));
             CREATE TABLE IF NOT EXISTS deliveries(
                 publication INTEGER PRIMARY KEY, chat INTEGER NOT NULL, message INTEGER NOT NULL,
                 card INTEGER NOT NULL, link TEXT, signature TEXT, exact TEXT,
@@ -103,12 +122,22 @@ class Store:
             CREATE INDEX IF NOT EXISTS delivery_check ON deliveries(chat,checked) WHERE missing<2;
             CREATE TABLE IF NOT EXISTS sent(chat INTEGER, source INTEGER, url TEXT,
                 kind TEXT NOT NULL DEFAULT 'video', PRIMARY KEY(chat,source,url));
+            CREATE TABLE IF NOT EXISTS tg_jobs(chat INTEGER, source INTEGER, payload TEXT NOT NULL,
+                PRIMARY KEY(chat,source));
+            CREATE TABLE IF NOT EXISTS tg_receipts(chat INTEGER, message INTEGER, payload TEXT NOT NULL,
+                PRIMARY KEY(chat,message));
             CREATE TABLE IF NOT EXISTS media_cache(chat INTEGER, url TEXT, file_id TEXT NOT NULL,
                 kind TEXT NOT NULL, used_at INTEGER NOT NULL, music INTEGER,
                 version INTEGER NOT NULL DEFAULT 2,
                 PRIMARY KEY(chat,url));
             CREATE TABLE IF NOT EXISTS music_actions(chat INTEGER, message INTEGER, url TEXT NOT NULL,
                 author TEXT NOT NULL, result INTEGER, PRIMARY KEY(chat,message));
+            CREATE INDEX IF NOT EXISTS music_result ON music_actions(chat,result);
+            CREATE VIEW IF NOT EXISTS keyboard_targets AS
+                SELECT chat,message,card,missing FROM deliveries
+                UNION ALL SELECT m.chat,m.result,d.card,0 FROM music_actions m JOIN deliveries d USING(chat,message)
+                WHERE m.result IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM deliveries v WHERE v.chat=m.chat AND v.message=m.result);
             CREATE TABLE IF NOT EXISTS album_parts(chat INTEGER, source INTEGER, url TEXT,
                 part INTEGER, message INTEGER NOT NULL, files TEXT NOT NULL,
                 PRIMARY KEY(chat,source,url,part));
@@ -137,7 +166,7 @@ class Store:
             self.db.execute('INSERT OR IGNORE INTO videos VALUES (?,?)', (chat, message))
 
     def vote_target(self, chat, message):
-        row = self.db.execute('''SELECT root.message,d.card FROM deliveries d
+        row = self.db.execute('''SELECT root.message,d.card FROM keyboard_targets d
             JOIN deliveries root ON root.publication=d.card AND root.chat=d.chat
             WHERE d.chat=? AND d.message=?''', (chat, message)).fetchone()
         return row or (message, None)
@@ -158,11 +187,14 @@ class Store:
             else:
                 self.db.execute('INSERT OR REPLACE INTO votes VALUES (?,?,?,?)', (chat, message, user, reaction))
             if card is not None:
-                # The clicked message is edited directly by the callback.
+                # Direct callback edits acknowledge their own revision on success.
                 self.db.execute('''INSERT OR REPLACE INTO keyboard_updates
-                    SELECT chat,message,? FROM deliveries
-                    WHERE chat=? AND card=? AND missing<2 AND message<>?''',
+                    SELECT chat,message,? FROM keyboard_targets
+                    WHERE chat=? AND card=? AND missing<2 ORDER BY message=?''',
                     (time.time_ns(), chat, card, clicked))
+            else:
+                self.db.execute('INSERT OR REPLACE INTO keyboard_updates VALUES (?,?,?)',
+                                (chat, clicked, time.time_ns()))
         return self.counts(chat, message)
 
     def counts(self, chat, message):
@@ -246,6 +278,8 @@ class Store:
         with self.db:
             self.db.execute('INSERT OR REPLACE INTO album_parts VALUES (?,?,?,?,?,?)',
                             (chat, source, url, part, message, json.dumps(files)))
+            self.db.execute("DELETE FROM sent WHERE chat=? AND source=? AND url=? AND kind='unconfirmed'",
+                            (chat, source, url))
 
     def close(self):
         self.db.close()
