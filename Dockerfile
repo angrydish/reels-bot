@@ -7,7 +7,7 @@ COPY requirements.lock.txt .
 RUN pip install --no-cache-dir -r requirements.lock.txt
 COPY VERSION ./
 COPY reels_bot/ ./reels_bot/
-COPY web/backend/disk.py ./web/backend/disk.py
+COPY web/backend/disk.py web/backend/mtclient.py ./web/backend/
 ENV PYTHONUNBUFFERED=1 MALLOC_ARENA_MAX=2 OMP_NUM_THREADS=1 NODE_OPTIONS=--max-old-space-size=128
 ARG BOT_VERSION=dev
 ARG BOT_REVISION=unknown

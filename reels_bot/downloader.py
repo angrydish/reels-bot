@@ -12,7 +12,8 @@ import sys
 from pathlib import Path
 
 from reels_bot.core import normalize_url
-from reels_bot.download_limits import (MAX_LOG_BYTES, MAX_MEDIA_BYTES, MAX_WORKSPACE_BYTES,
+from reels_bot.download_limits import (LARGE_WORKSPACE_BYTES, MAX_LARGE_VIDEO_BYTES,
+                                       MAX_LOG_BYTES, MAX_MEDIA_BYTES, MAX_WORKSPACE_BYTES,
                                        MAX_WORKSPACE_ENTRIES, MIN_FREE_BYTES, DownloadLimitExceeded)
 
 MAX_BYTES = MAX_MEDIA_BYTES
@@ -78,7 +79,7 @@ def failure_reason(detail):
     return 'unknown'
 
 
-def failure_message(source, detail):
+def failure_message(source, detail, *, video_limit=MAX_BYTES):
     reason = failure_reason(detail)
     messages = {
         'timeout': f'{source} не ответил вовремя. Попробуй позже.',
@@ -89,7 +90,7 @@ def failure_message(source, detail):
         'rate_limit': f'{source} ограничил частоту запросов (429/rate limit). Попробуй позже.',
         'forbidden': f'{source} запретил доступ (403). Возможны ограничения сервера или сессии.',
         'not_found': f'{source} не нашёл публикацию (404).',
-        'too_large': 'Ролик больше допустимого размера.',
+        'too_large': f'Ролик больше допустимого размера ({video_limit // 1_000_000} МБ).',
         'photo_too_large': 'Фотография больше 10 МБ; отправить её без обработки нельзя.',
         'photo_unavailable': f'{source} не предоставил доступное изображение. Возможно, доступ ограничен или данные публикации неполные.',
         'photo_conversion_failed': 'Не удалось подготовить фотографию в формате JPEG для Telegram.',
@@ -164,7 +165,7 @@ def read_album(path, *, allow_unconverted=False):
         raise DownloadError(failure_message('Instagram', 'ALBUM_UNAVAILABLE')) from None
 
 
-def check_workspace(directory):
+def check_workspace(directory, *, large_video=False):
     if shutil.disk_usage(directory).free < MIN_FREE_BYTES:
         raise DownloadLimitExceeded('LOW_DISK_SPACE')
     root = Path(directory)
@@ -190,13 +191,13 @@ def check_workspace(directory):
                     pending.append(Path(child.path))
                 elif stat.S_ISREG(info.st_mode):
                     size += max(info.st_size, getattr(info, 'st_blocks', 0) * 512)
-                    if size > MAX_WORKSPACE_BYTES:
+                    if size > (LARGE_WORKSPACE_BYTES if large_video else MAX_WORKSPACE_BYTES):
                         raise DownloadLimitExceeded('WORKSPACE_LIMIT')
                 else:
                     raise DownloadLimitExceeded('WORKSPACE_LIMIT')
 
 
-async def run_process(args, diagnostics, timeout, source, stdout=asyncio.subprocess.DEVNULL):
+async def run_process(args, diagnostics, timeout, source, stdout=asyncio.subprocess.DEVNULL, *, large_video=False):
     env = os.environ.copy()
     env.setdefault('NODE_OPTIONS', '--max-old-space-size=128')
     env.setdefault('MALLOC_ARENA_MAX', '2')
@@ -204,7 +205,7 @@ async def run_process(args, diagnostics, timeout, source, stdout=asyncio.subproc
     directory = Path(diagnostics).parent
     env.update(TMPDIR=str(directory.resolve()), TMP=str(directory.resolve()), TEMP=str(directory.resolve()))
     try:
-        check_workspace(directory)
+        check_workspace(directory, large_video=large_video)
     except DownloadLimitExceeded as exc:
         raise DownloadError(failure_message(source, str(exc))) from None
     Path(diagnostics).write_bytes(b'')
@@ -237,7 +238,7 @@ async def run_process(args, diagnostics, timeout, source, stdout=asyncio.subproc
 
     async def watch_workspace():
         while True:
-            check_workspace(directory)
+            check_workspace(directory, large_video=large_video)
             await asyncio.sleep(0.1)
 
     reader = asyncio.create_task(drain_diagnostics()) if getattr(process, 'stderr', None) is not None else None
@@ -257,7 +258,7 @@ async def run_process(args, diagnostics, timeout, source, stdout=asyncio.subproc
         await waiter
         if watcher.done():
             watcher.result()
-        check_workspace(directory)
+        check_workspace(directory, large_video=large_video)
 
     try:
         await asyncio.wait_for(supervise(), timeout)
@@ -282,16 +283,19 @@ async def run_process(args, diagnostics, timeout, source, stdout=asyncio.subproc
             await asyncio.gather(reader, return_exceptions=True)
             Path(diagnostics).write_bytes(tail)
     if process.returncode == -getattr(signal, 'SIGXFSZ', 9999):
-        raise DownloadError(failure_message(source, 'DOWNLOAD_TOO_LARGE'))
+        limit = MAX_LARGE_VIDEO_BYTES if large_video else MAX_BYTES
+        raise DownloadError(failure_message(source, 'DOWNLOAD_TOO_LARGE', video_limit=limit))
     return process.returncode
 
 
-async def download(url, directory, cookies=None, timeout=150, *, music_video=False):
+async def download(url, directory, cookies=None, timeout=150, *, music_video=False, large_video=False):
     canonical = normalize_url(url)
     if not canonical:
         raise DownloadError('Неподдерживаемая ссылка.')
     youtube = canonical.startswith('https://www.youtube.com/')
     instagram = canonical.startswith('https://www.instagram.com/')
+    large_video = large_video and instagram and not music_video
+    video_limit = MAX_LARGE_VIDEO_BYTES if large_video else MAX_BYTES
     if not instagram and music_video:
         raise DownloadError(failure_message('Instagram', 'MUSIC_UNAVAILABLE'))
     source = 'YouTube' if youtube else 'Instagram' if instagram else 'TikTok'
@@ -319,6 +323,8 @@ async def download(url, directory, cookies=None, timeout=150, *, music_video=Fal
                  canonical, str(directory)]
         if music_video:
             args += ['--music-video']
+        elif large_video:
+            args += ['--large-video']
     else:
         args = [sys.executable, '-m', 'reels_bot.workers.tiktok', canonical, str(directory)]
     if cookies and instagram:
@@ -333,7 +339,10 @@ async def download(url, directory, cookies=None, timeout=150, *, music_video=Fal
     if youtube:
         args += ['--', canonical]
     diagnostics = Path(directory) / 'download.log'
-    returncode = await run_process(args, diagnostics, timeout, source)
+    if large_video:
+        returncode = await run_process(args, diagnostics, timeout, source, large_video=True)
+    else:
+        returncode = await run_process(args, diagnostics, timeout, source)
     album = Path(directory) / 'album.json'
     if not youtube and not music_video and returncode == 0 and album.exists():
         data = read_album(album, allow_unconverted=True)
@@ -369,9 +378,9 @@ async def download(url, directory, cookies=None, timeout=150, *, music_video=Fal
         # Enough to distinguish the common failures, without leaking raw stderr.
         LOG.warning('Download failed: source=%s reason=%s exit=%s',
                     source, failure_reason(detail), returncode)
-        raise DownloadError(failure_message(source, detail))
-    if not 0 < video.stat().st_size <= MAX_BYTES:
-        raise DownloadError('Ролик пустой или больше 48 МБ. Исходное сообщение не удалено.')
+        raise DownloadError(failure_message(source, detail, video_limit=video_limit))
+    if not 0 < video.stat().st_size <= video_limit:
+        raise DownloadError(f'Ролик пустой или больше {video_limit // 1_000_000} МБ. Исходное сообщение не удалено.')
     return video
 
 

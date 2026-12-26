@@ -155,7 +155,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Store(Path(self.tmp.name) / 'bot.db')
         self.service = ReelsBot(self.store)
-        self.message = SimpleNamespace(chat_id=-100, message_id=7, message_thread_id=5,
+        self.message = SimpleNamespace(chat_id=-100, message_id=7, message_thread_id=5, is_topic_message=True,
             text=URL, caption=None, entities=(), caption_entities=(),
             from_user=SimpleNamespace(full_name='Никита'), sender_chat=None,
             delete=AsyncMock(), reply_text=AsyncMock())
@@ -389,7 +389,7 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(worker.done() for worker in self.service.workers))
 
     def music_update(self, register=True):
-        message = SimpleNamespace(chat_id=-100, message_id=100, message_thread_id=5,
+        message = SimpleNamespace(chat_id=-100, message_id=100, message_thread_id=5, is_topic_message=True,
             chat=SimpleNamespace(id=-100), reply_text=AsyncMock(), delete=AsyncMock())
         query = SimpleNamespace(message=message, data='music', from_user=SimpleNamespace(id=42),
                                 answer=AsyncMock(), edit_message_reply_markup=AsyncMock())

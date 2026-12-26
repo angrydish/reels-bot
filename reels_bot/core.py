@@ -157,8 +157,15 @@ class Store:
 
     def mark_sent(self, chat, source, url, kind='video'):
         with self.db:
-            self.db.execute('INSERT OR IGNORE INTO sent(chat,source,url,kind) VALUES (?,?,?,?)',
+            self.db.execute('''INSERT INTO sent(chat,source,url,kind) VALUES (?,?,?,?)
+                            ON CONFLICT(chat,source,url) DO UPDATE SET kind=excluded.kind
+                            WHERE sent.kind='unconfirmed' ''',
                             (chat, source, url, kind))
+
+    def clear_unconfirmed(self, chat, source, url):
+        with self.db:
+            self.db.execute("DELETE FROM sent WHERE chat=? AND source=? AND url=? AND kind='unconfirmed'",
+                            (chat, source, url))
 
     def cached_media(self, chat, url):
         # Do not reuse authenticated/private content across different chats.

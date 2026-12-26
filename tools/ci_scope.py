@@ -7,7 +7,7 @@ def checks(paths):
     for path in paths:
         if path in (b'VERSION', b'CHANGELOG.md', b'README.md', b'LICENSE') or path.startswith(b'docs/'):
             continue
-        if path == b'web/backend/disk.py':
+        if path in (b'web/backend/disk.py', b'web/backend/mtclient.py'):
             return {'bot', 'web', 'caddy'}
         if path.startswith((b'web/', b'tests/browser/')):
             selected.add('web')

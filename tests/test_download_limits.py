@@ -320,7 +320,7 @@ class ProcessBudgetTests(unittest.IsolatedAsyncioTestCase):
     async def test_running_job_stops_if_shared_disk_reserve_is_consumed(self):
         calls = 0
 
-        def check(directory):
+        def check(directory, *, large_video=False):
             nonlocal calls
             calls += 1
             if calls > 2:

@@ -9,7 +9,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from reels_bot.core import normalize_url
-from reels_bot.download_limits import DownloadLimitExceeded, limit_worker_files, limited_ytdlp
+from reels_bot.download_limits import (LARGE_TRANSFER_BYTES, MAX_LARGE_VIDEO_BYTES, DownloadLimitExceeded,
+                                       TransferBudget, limit_worker_files, limited_ytdlp)
 from reels_bot.downloader import (MAX_ALBUM_BYTES, MAX_ALBUM_ITEMS, MAX_AUDIO_BYTES, MAX_BYTES,
                                   MAX_PHOTO_BYTES, failure_reason)
 
@@ -342,7 +343,7 @@ def fetch_album(ydl, info, entries, directory):
     (Path(directory) / 'album.json').write_text(json.dumps({'items': items, 'audio_status': status}))
 
 
-def fetch(ydl, url, directory, music_video=False):
+def fetch(ydl, url, directory, music_video=False, *, budget=None, large_video=False):
     from yt_dlp.utils import DownloadError
 
     # Extract once. Do not scrape the post again just to retrieve a photo.
@@ -366,6 +367,19 @@ def fetch(ydl, url, directory, music_video=False):
     if info.get('formats') or info.get('url'):
         if music_video:
             raise PhotoError('MUSIC_UNAVAILABLE')
+        # Only a single video can use MTProto. Keep the original counters,
+        # including bytes already spent on extraction.
+        if budget is not None:
+            budget.check_length = True
+            if large_video:
+                budget.file_limit = MAX_LARGE_VIDEO_BYTES
+                budget.total_limit = LARGE_TRANSFER_BYTES
+                ydl.params['max_filesize'] = budget.file_limit
+                ydl.format_selector = ydl.build_format_selector(f'best[ext=mp4][filesize<=?{budget.file_limit}]')
+            ready = [f for f in info.get('formats') or [info] if f.get('ext') == 'mp4'
+                     and f.get('vcodec') != 'none' and f.get('acodec') != 'none']
+            if ready and all((f.get('filesize') or 0) > budget.file_limit for f in ready):
+                budget.fail('DOWNLOAD_TOO_LARGE')
         ydl.process_ie_result(info, download=True)
     else:
         if not photo_candidates(info):
@@ -378,7 +392,7 @@ def fetch(ydl, url, directory, music_video=False):
             (Path(directory) / 'photo_music.json').write_text(json.dumps({'available': bool(music)}))
 
 
-def main():
+def main(*, worker=False):
     from yt_dlp.networking.exceptions import HTTPError
     from yt_dlp.utils import DownloadError
 
@@ -387,14 +401,17 @@ def main():
     parser.add_argument('directory')
     parser.add_argument('--cookies')
     parser.add_argument('--music-video', action='store_true')
+    parser.add_argument('--large-video', action='store_true')
     args = parser.parse_args()
+    if worker:
+        limit_worker_files(large_video=args.large_video)
     directory = args.directory
     options = {
         'quiet': True, 'noprogress': True, 'cachedir': False,
         'socket_timeout': 20, 'retries': 1, 'extractor_retries': 1,
         'noplaylist': True, 'playlist_items': '1',
         'ignore_no_formats_error': True,
-        'format': 'best[ext=mp4][filesize<=?48000000]',
+        'format': f'best[ext=mp4][filesize<=?{MAX_BYTES}]',
         'format_sort': ['res:720'], 'max_filesize': MAX_BYTES,
         'buffersize': 64 * 1024, 'noresizebuffer': True,
         'concurrent_fragment_downloads': 1, 'fixup': 'never',
@@ -404,9 +421,10 @@ def main():
     if args.cookies:
         options['cookiefile'] = args.cookies
     try:
-        with limited_ytdlp(options, auto_init=False) as ydl:
+        budget = TransferBudget()
+        with limited_ytdlp(options, auto_init=False, budget=budget) as ydl:
             ydl.add_info_extractor(instagram_extractor())
-            fetch(ydl, args.url, directory, args.music_video)
+            fetch(ydl, args.url, directory, args.music_video, budget=budget, large_video=args.large_video)
     except DownloadLimitExceeded as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -426,5 +444,4 @@ def main():
 
 
 if __name__ == '__main__':
-    limit_worker_files()
-    raise SystemExit(main())
+    raise SystemExit(main(worker=True))
